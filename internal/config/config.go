@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/mail"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -16,6 +17,10 @@ const (
 	EnvDev  = "dev"
 	EnvTest = "test"
 	EnvProd = "prod"
+
+	RegistrationOpen      = "open"
+	RegistrationAllowlist = "allowlist"
+	RegistrationClosed    = "closed"
 
 	DefaultDevJWTSecret = "dev-insecure-jwt-secret-change-in-production-32b!"
 	DefaultDevOTPPepper = "dev-insecure-otp-pepper-change-in-production-32b!"
@@ -47,17 +52,25 @@ type Config struct {
 	CORSOrigins    []string
 	TrustedProxies []string
 
-	MaxUserStorageBytes int64
-	MaxPayloadBytes     int64
-	MaxSnapshotsPerSlot int
-	MaxSlotsPerUser     int
-	MaxSessionsPerUser  int
+	RegistrationMode    string   // open | allowlist | closed
+	AllowedEmails       []string // normalized lowercase
+	AllowedEmailDomains []string // normalized lowercase
+	PortalShowAdminLink bool
+
+	MaxUsers             int
+	MaxTotalStorageBytes int64
+	MaxUserStorageBytes  int64
+	MaxPayloadBytes      int64
+	MaxSnapshotsPerSlot  int
+	MaxSlotsPerUser      int
+	MaxSessionsPerUser   int
 
 	RateLimitAuthIPRPM         int
 	RateLimitSyncUserRPM       int
 	RateLimitOTPVerifyEmailRPM int
 	OTPEmailCooldown           time.Duration
 	OTPEmailMaxPerHour         int
+	GlobalOTPMaxPerHour        int
 
 	AccessTokenTTL     time.Duration
 	RefreshTokenTTL    time.Duration
@@ -70,7 +83,7 @@ type Config struct {
 }
 
 // AppVersion can be overridden at build time via -ldflags "-X fluentread-cloud/internal/config.AppVersion=v1.x.y".
-var AppVersion = "1.1.0"
+var AppVersion = "1.2.0"
 
 // DefaultForEnv returns environment-appropriate defaults for dev, test, or prod.
 func DefaultForEnv(env string) Config {
@@ -80,22 +93,25 @@ func DefaultForEnv(env string) Config {
 	}
 
 	cfg := Config{
-		Env:                 e,
-		Version:             AppVersion,
-		SiteName:            "FluentRead Cloud",
-		MailerFrom:          "FluentRead Cloud <noreply@fluentread.app>",
-		MaxUserStorageBytes: 1 * 1024 * 1024,     // 1 MiB
-		MaxPayloadBytes:     1 * 1024 * 1024,     // 1 MiB
-		MaxSnapshotsPerSlot: 5,                   // 1 active + 4 archived
-		MaxSlotsPerUser:     4,                   // settings, vocabulary, corrections, materials
-		MaxSessionsPerUser:  10,                  // max active device sessions
-		AccessTokenTTL:      15 * time.Minute,    // 900s
-		RefreshTokenTTL:     30 * 24 * time.Hour, // 2592000s
-		SessionMaxLifetime:  90 * 24 * time.Hour, // absolute session cap
-		RefreshGraceWindow:  15 * time.Second,
-		OTPTTL:              10 * time.Minute, // 600s
-		OTPMaxAttempts:      5,
-		AdminSessionTTL:     8 * time.Hour,
+		Env:                  e,
+		Version:              AppVersion,
+		SiteName:             "FluentRead Cloud",
+		MailerFrom:           "FluentRead Cloud <noreply@fluentread.app>",
+		RegistrationMode:     RegistrationOpen,
+		MaxUsers:             0,
+		MaxTotalStorageBytes: 0,
+		MaxUserStorageBytes:  1 * 1024 * 1024,     // 1 MiB
+		MaxPayloadBytes:      1 * 1024 * 1024,     // 1 MiB
+		MaxSnapshotsPerSlot:  5,                   // 1 active + 4 archived
+		MaxSlotsPerUser:      4,                   // settings, vocabulary, corrections, materials
+		MaxSessionsPerUser:   10,                  // max active device sessions
+		AccessTokenTTL:       15 * time.Minute,    // 900s
+		RefreshTokenTTL:      30 * 24 * time.Hour, // 2592000s
+		SessionMaxLifetime:   90 * 24 * time.Hour, // absolute session cap
+		RefreshGraceWindow:   15 * time.Second,
+		OTPTTL:               10 * time.Minute, // 600s
+		OTPMaxAttempts:       5,
+		AdminSessionTTL:      8 * time.Hour,
 	}
 
 	switch e {
@@ -106,11 +122,13 @@ func DefaultForEnv(env string) Config {
 		cfg.OTPPepper = DefaultDevOTPPepper
 		cfg.MailerMode = "console"
 		cfg.CORSOrigins = defaultDevCORSOrigins()
+		cfg.PortalShowAdminLink = true
 		cfg.RateLimitAuthIPRPM = 10
 		cfg.RateLimitSyncUserRPM = 30
 		cfg.RateLimitOTPVerifyEmailRPM = 10
 		cfg.OTPEmailCooldown = 60 * time.Second
 		cfg.OTPEmailMaxPerHour = 5
+		cfg.GlobalOTPMaxPerHour = 60
 		cfg.JanitorInterval = 10 * time.Minute
 	case EnvTest:
 		cfg.HTTPAddr = "127.0.0.1:0"
@@ -119,11 +137,13 @@ func DefaultForEnv(env string) Config {
 		cfg.OTPPepper = DefaultDevOTPPepper
 		cfg.MailerMode = "stub"
 		cfg.CORSOrigins = defaultDevCORSOrigins()
+		cfg.PortalShowAdminLink = true
 		cfg.RateLimitAuthIPRPM = 1000
 		cfg.RateLimitSyncUserRPM = 1000
 		cfg.RateLimitOTPVerifyEmailRPM = 1000
 		cfg.OTPEmailCooldown = 0
 		cfg.OTPEmailMaxPerHour = 1000
+		cfg.GlobalOTPMaxPerHour = 10000
 		cfg.JanitorInterval = 0
 	case EnvProd:
 		cfg.HTTPAddr = ":8080"
@@ -132,11 +152,13 @@ func DefaultForEnv(env string) Config {
 		cfg.OTPPepper = ""
 		cfg.MailerMode = "resend"
 		cfg.CORSOrigins = nil
+		cfg.PortalShowAdminLink = false
 		cfg.RateLimitAuthIPRPM = 10
 		cfg.RateLimitSyncUserRPM = 12
 		cfg.RateLimitOTPVerifyEmailRPM = 10
 		cfg.OTPEmailCooldown = 60 * time.Second
 		cfg.OTPEmailMaxPerHour = 5
+		cfg.GlobalOTPMaxPerHour = 60
 		cfg.JanitorInterval = 10 * time.Minute
 	default:
 		// Keep invalid env so Validate() reports a clear error.
@@ -263,6 +285,36 @@ func applyEnv(cfg *Config, getenv func(string) (string, bool)) error {
 	if v, ok := getenv("TRUSTED_PROXIES"); ok {
 		cfg.TrustedProxies = splitCSV(v)
 	}
+	if v, ok := getenv("REGISTRATION_MODE"); ok && strings.TrimSpace(v) != "" {
+		cfg.RegistrationMode = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v, ok := getenv("ALLOWED_EMAILS"); ok {
+		cfg.AllowedEmails = splitLowerCSV(v)
+	}
+	if v, ok := getenv("ALLOWED_EMAIL_DOMAINS"); ok {
+		cfg.AllowedEmailDomains = splitDomainCSV(v)
+	}
+	if v, ok := getenv("PORTAL_SHOW_ADMIN_LINK"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid PORTAL_SHOW_ADMIN_LINK: %w", err)
+		}
+		cfg.PortalShowAdminLink = b
+	}
+	if v, ok := getenv("MAX_USERS"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid MAX_USERS: %w", err)
+		}
+		cfg.MaxUsers = n
+	}
+	if v, ok := getenv("MAX_TOTAL_STORAGE_BYTES"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid MAX_TOTAL_STORAGE_BYTES: %w", err)
+		}
+		cfg.MaxTotalStorageBytes = n
+	}
 	if v, ok := getenv("MAX_USER_STORAGE_BYTES"); ok && strings.TrimSpace(v) != "" {
 		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 		if err != nil {
@@ -333,6 +385,13 @@ func applyEnv(cfg *Config, getenv func(string) (string, bool)) error {
 		}
 		cfg.OTPEmailMaxPerHour = n
 	}
+	if v, ok := getenv("GLOBAL_OTP_MAX_PER_HOUR"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid GLOBAL_OTP_MAX_PER_HOUR: %w", err)
+		}
+		cfg.GlobalOTPMaxPerHour = n
+	}
 	return nil
 }
 
@@ -351,18 +410,25 @@ func applyFlags(cfg *Config, args []string) error {
 		smtpHostFlag       = fs.String("smtp-host", cfg.SMTPHost, "SMTP host")
 		smtpPortFlag       = fs.Int("smtp-port", cfg.SMTPPort, "SMTP port")
 		smtpUserFlag       = fs.String("smtp-user", cfg.SMTPUser, "SMTP username")
-		corsFlag           = fs.String("cors-origins", strings.Join(cfg.CORSOrigins, ","), "comma-separated allowed CORS origins")
-		trustedProxiesFlag = fs.String("trusted-proxies", strings.Join(cfg.TrustedProxies, ","), "comma-separated trusted reverse-proxy CIDRs")
-		maxUserBytesFlag   = fs.Int64("max-user-bytes", cfg.MaxUserStorageBytes, "max storage bytes per user")
-		maxPayloadFlag     = fs.Int64("max-payload-bytes", cfg.MaxPayloadBytes, "max payload bytes per slot")
-		maxSnapshotsFlag   = fs.Int("max-snapshots", cfg.MaxSnapshotsPerSlot, "max snapshots per slot (including active)")
-		maxSlotsFlag       = fs.Int("max-slots", cfg.MaxSlotsPerUser, "max slots per user")
-		maxSessionsFlag    = fs.Int("max-sessions", cfg.MaxSessionsPerUser, "max sessions per user")
-		rlAuthIPFlag       = fs.Int("rl-auth-ip", cfg.RateLimitAuthIPRPM, "auth rate limit per IP (requests/min)")
-		rlSyncUserFlag     = fs.Int("rl-sync-user", cfg.RateLimitSyncUserRPM, "sync rate limit per user (requests/min)")
-		rlOTPVerifyFlag    = fs.Int("rl-otp-verify-email", cfg.RateLimitOTPVerifyEmailRPM, "OTP verify rate limit per email (requests/min)")
-		otpCooldownFlag    = fs.Int("otp-email-cooldown-sec", int(cfg.OTPEmailCooldown.Seconds()), "per-email OTP send cooldown in seconds")
-		otpMaxPerHourFlag  = fs.Int("otp-email-max-per-hour", cfg.OTPEmailMaxPerHour, "per-email max OTP sends per hour")
+		corsFlag             = fs.String("cors-origins", strings.Join(cfg.CORSOrigins, ","), "comma-separated allowed CORS origins")
+		trustedProxiesFlag   = fs.String("trusted-proxies", strings.Join(cfg.TrustedProxies, ","), "comma-separated trusted reverse-proxy CIDRs")
+		regModeFlag          = fs.String("registration-mode", cfg.RegistrationMode, "registration policy (open|allowlist|closed)")
+		allowedEmailsFlag    = fs.String("allowed-emails", strings.Join(cfg.AllowedEmails, ","), "comma-separated allowlisted email addresses")
+		allowedDomainsFlag   = fs.String("allowed-email-domains", strings.Join(cfg.AllowedEmailDomains, ","), "comma-separated allowlisted email domains")
+		showAdminLinkFlag    = fs.Bool("portal-show-admin-link", cfg.PortalShowAdminLink, "show Admin Console link on public status portal")
+		maxUsersFlag         = fs.Int("max-users", cfg.MaxUsers, "maximum registered users (0 = unlimited)")
+		maxTotalStorageFlag  = fs.Int64("max-total-storage-bytes", cfg.MaxTotalStorageBytes, "maximum total instance storage bytes (0 = unlimited)")
+		maxUserBytesFlag     = fs.Int64("max-user-bytes", cfg.MaxUserStorageBytes, "max storage bytes per user")
+		maxPayloadFlag       = fs.Int64("max-payload-bytes", cfg.MaxPayloadBytes, "max payload bytes per slot")
+		maxSnapshotsFlag     = fs.Int("max-snapshots", cfg.MaxSnapshotsPerSlot, "max snapshots per slot (including active)")
+		maxSlotsFlag         = fs.Int("max-slots", cfg.MaxSlotsPerUser, "max slots per user")
+		maxSessionsFlag      = fs.Int("max-sessions", cfg.MaxSessionsPerUser, "max sessions per user")
+		rlAuthIPFlag         = fs.Int("rl-auth-ip", cfg.RateLimitAuthIPRPM, "auth rate limit per IP (requests/min)")
+		rlSyncUserFlag       = fs.Int("rl-sync-user", cfg.RateLimitSyncUserRPM, "sync rate limit per user (requests/min)")
+		rlOTPVerifyFlag      = fs.Int("rl-otp-verify-email", cfg.RateLimitOTPVerifyEmailRPM, "OTP verify rate limit per email (requests/min)")
+		otpCooldownFlag      = fs.Int("otp-email-cooldown-sec", int(cfg.OTPEmailCooldown.Seconds()), "per-email OTP send cooldown in seconds")
+		otpMaxPerHourFlag    = fs.Int("otp-email-max-per-hour", cfg.OTPEmailMaxPerHour, "per-email max OTP sends per hour")
+		globalOTPMaxHourFlag = fs.Int("global-otp-max-per-hour", cfg.GlobalOTPMaxPerHour, "global max OTP sends per hour across all emails")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -395,6 +461,18 @@ func applyFlags(cfg *Config, args []string) error {
 			cfg.CORSOrigins = splitCSV(*corsFlag)
 		case "trusted-proxies":
 			cfg.TrustedProxies = splitCSV(*trustedProxiesFlag)
+		case "registration-mode":
+			cfg.RegistrationMode = strings.ToLower(strings.TrimSpace(*regModeFlag))
+		case "allowed-emails":
+			cfg.AllowedEmails = splitLowerCSV(*allowedEmailsFlag)
+		case "allowed-email-domains":
+			cfg.AllowedEmailDomains = splitDomainCSV(*allowedDomainsFlag)
+		case "portal-show-admin-link":
+			cfg.PortalShowAdminLink = *showAdminLinkFlag
+		case "max-users":
+			cfg.MaxUsers = *maxUsersFlag
+		case "max-total-storage-bytes":
+			cfg.MaxTotalStorageBytes = *maxTotalStorageFlag
 		case "max-user-bytes":
 			cfg.MaxUserStorageBytes = *maxUserBytesFlag
 		case "max-payload-bytes":
@@ -415,6 +493,8 @@ func applyFlags(cfg *Config, args []string) error {
 			cfg.OTPEmailCooldown = time.Duration(*otpCooldownFlag) * time.Second
 		case "otp-email-max-per-hour":
 			cfg.OTPEmailMaxPerHour = *otpMaxPerHourFlag
+		case "global-otp-max-per-hour":
+			cfg.GlobalOTPMaxPerHour = *globalOTPMaxHourFlag
 		}
 	})
 
@@ -448,19 +528,28 @@ func ParseProxyCIDR(raw string) (netip.Prefix, error) {
 		if err != nil {
 			return netip.Prefix{}, err
 		}
+		if p.Addr().Zone() != "" {
+			return netip.Prefix{}, errors.New("zoned IPv6 prefixes are not allowed")
+		}
 		addr := p.Addr().Unmap()
 		if addr.Is4() && p.Addr().Is4In6() {
 			bits := p.Bits() - 96
-			if bits < 0 {
-				bits = 0
+			if bits <= 0 {
+				return netip.Prefix{}, errors.New("wildcard /0 proxy prefix is forbidden")
 			}
 			return netip.PrefixFrom(addr, bits).Masked(), nil
+		}
+		if p.Bits() == 0 {
+			return netip.Prefix{}, errors.New("wildcard /0 proxy prefix is forbidden")
 		}
 		return p.Masked(), nil
 	}
 	addr, err := netip.ParseAddr(trimmed)
 	if err != nil {
 		return netip.Prefix{}, err
+	}
+	if addr.Zone() != "" {
+		return netip.Prefix{}, errors.New("zoned IPv6 addresses are not allowed")
 	}
 	addr = addr.Unmap()
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
@@ -495,10 +584,28 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Sprintf("MAILER_MODE must be one of console, stub, resend, smtp (got %q)", c.MailerMode))
 	}
 
+	if strings.ContainsAny(c.MailerFrom, "\r\n") {
+		errs = append(errs, "MAILER_FROM must not contain newline characters")
+	} else if addr, err := mail.ParseAddress(strings.TrimSpace(c.MailerFrom)); err != nil || addr.Address == "" {
+		errs = append(errs, fmt.Sprintf("MAILER_FROM must be a valid RFC 5322 email address (got %q)", c.MailerFrom))
+	}
+
+	switch c.RegistrationMode {
+	case "", RegistrationOpen, RegistrationAllowlist, RegistrationClosed:
+	default:
+		errs = append(errs, fmt.Sprintf("REGISTRATION_MODE must be one of open, allowlist, closed (got %q)", c.RegistrationMode))
+	}
+
 	if _, err := c.ParsedTrustedProxies(); err != nil {
 		errs = append(errs, err.Error())
 	}
 
+	if c.MaxUsers < 0 {
+		errs = append(errs, "MAX_USERS must be >= 0")
+	}
+	if c.MaxTotalStorageBytes < 0 {
+		errs = append(errs, "MAX_TOTAL_STORAGE_BYTES must be >= 0")
+	}
 	if c.MaxUserStorageBytes <= 0 {
 		errs = append(errs, "MAX_USER_STORAGE_BYTES must be > 0")
 	}
@@ -528,6 +635,9 @@ func (c Config) Validate() error {
 	}
 	if c.OTPEmailMaxPerHour <= 0 {
 		errs = append(errs, "OTP_EMAIL_MAX_PER_HOUR must be > 0")
+	}
+	if c.GlobalOTPMaxPerHour <= 0 {
+		errs = append(errs, "GLOBAL_OTP_MAX_PER_HOUR must be > 0")
 	}
 
 	if len(c.SiteName) > 64 {
@@ -671,6 +781,33 @@ func splitCSV(raw string) []string {
 		trimmed := strings.TrimSpace(p)
 		if trimmed != "" {
 			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func splitLowerCSV(raw string) []string {
+	items := splitCSV(raw)
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		out = append(out, strings.ToLower(item))
+	}
+	return out
+}
+
+func splitDomainCSV(raw string) []string {
+	items := splitCSV(raw)
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		d := strings.TrimPrefix(strings.ToLower(item), "@")
+		if d != "" {
+			out = append(out, d)
 		}
 	}
 	return out

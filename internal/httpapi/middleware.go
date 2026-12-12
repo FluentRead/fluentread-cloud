@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fluentread-cloud/internal/config"
@@ -39,23 +42,63 @@ func principalFromContext(ctx context.Context) (service.AuthPrincipal, bool) {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int
-	userID string
+	status      int
+	bytes       int
+	userID      string
+	wroteHeader bool
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
-	sr.status = code
-	sr.ResponseWriter.WriteHeader(code)
+	if !sr.wroteHeader {
+		sr.status = code
+		sr.wroteHeader = true
+		sr.ResponseWriter.WriteHeader(code)
+	}
 }
 
 func (sr *statusRecorder) Write(b []byte) (int, error) {
-	if sr.status == 0 {
+	if !sr.wroteHeader {
 		sr.status = http.StatusOK
+		sr.wroteHeader = true
 	}
 	n, err := sr.ResponseWriter.Write(b)
 	sr.bytes += n
 	return n, err
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+func setLoggedUserID(w http.ResponseWriter, userID string) {
+	for w != nil {
+		if sr, ok := w.(*statusRecorder); ok {
+			sr.userID = userID
+			return
+		}
+		if u, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+			w = u.Unwrap()
+		} else {
+			return
+		}
+	}
+}
+
+func hasWrittenHeader(w http.ResponseWriter) bool {
+	for w != nil {
+		if sr, ok := w.(*statusRecorder); ok {
+			return sr.wroteHeader
+		}
+		if gw, ok := w.(*gzipResponseWriter); ok {
+			return gw.wroteHeader
+		}
+		if u, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+			w = u.Unwrap()
+		} else {
+			return false
+		}
+	}
+	return false
 }
 
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
@@ -92,10 +135,10 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
 		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/admin/") {
 			h.Set("Cache-Control", "no-store")
 			h.Set("Pragma", "no-cache")
-			h.Set("X-Frame-Options", "DENY")
 		}
 		if s.cfg.Env == config.EnvProd {
 			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
@@ -106,6 +149,16 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Hard-skip ALL CORS headers on /api/admin/* and reject cross-origin preflights.
+		if strings.HasPrefix(r.URL.Path, "/api/admin/") || r.URL.Path == "/api/admin" {
+			if r.Method == http.MethodOptions && strings.TrimSpace(r.Header.Get("Origin")) != "" {
+				s.writeError(w, r, domain.ErrForbidden("cross-origin preflight to admin API is forbidden"))
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		// Always advertise Vary: Origin so shared caches never mix CORS responses across origins.
 		w.Header().Add("Vary", "Origin")
 
@@ -122,6 +175,124 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+		return w
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	useGzip     bool
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *gzipResponseWriter) decideCompression(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200) {
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if g.Header().Get("Content-Encoding") != "" {
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	ct := strings.ToLower(g.Header().Get("Content-Type"))
+	if isCompressibleContentType(ct) {
+		g.useGzip = true
+		g.Header().Set("Content-Encoding", "gzip")
+		g.Header().Add("Vary", "Accept-Encoding")
+		g.Header().Del("Content-Length")
+		gz := gzipWriterPool.Get().(*gzip.Writer)
+		gz.Reset(g.ResponseWriter)
+		g.gz = gz
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	g.decideCompression(code)
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !g.wroteHeader {
+		if g.Header().Get("Content-Type") == "" {
+			g.Header().Set("Content-Type", http.DetectContentType(b))
+		}
+		g.decideCompression(http.StatusOK)
+	}
+	if g.useGzip && g.gz != nil {
+		return g.gz.Write(b)
+	}
+	return g.ResponseWriter.Write(b)
+}
+
+func (g *gzipResponseWriter) Close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+	}
+}
+
+func isCompressibleContentType(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	return strings.HasPrefix(ct, "text/") ||
+		ct == "application/json" ||
+		ct == "application/javascript" ||
+		ct == "application/x-javascript" ||
+		ct == "image/svg+xml"
+}
+
+func acceptsGzip(r *http.Request) bool {
+	ae := r.Header.Get("Accept-Encoding")
+	if ae == "" {
+		return false
+	}
+	for _, part := range strings.Split(ae, ",") {
+		item := strings.TrimSpace(strings.ToLower(part))
+		if item == "gzip" {
+			return true
+		}
+		if strings.HasPrefix(item, "gzip;") {
+			// Respect explicit q=0 opt-out.
+			if strings.Contains(item, "q=0") && !strings.Contains(item, "q=0.") {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || r.Method == http.MethodOptions ||
+			r.URL.Path == "/api/admin/maintenance/backup" || !acceptsGzip(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.Close()
+		next.ServeHTTP(gw, r)
 	})
 }
 
@@ -207,9 +378,12 @@ func (s *Server) recoveryMiddleware(next http.Handler) http.Handler {
 						slog.String("request_id", requestIDFromContext(r.Context())),
 						slog.String("method", r.Method),
 						slog.String("path", r.URL.Path),
+						slog.Any("panic", rec),
 					)
 				}
-				s.writeError(w, r, domain.NewAPIError(http.StatusInternalServerError, domain.ErrCodeInternal, "internal server error", nil))
+				if !hasWrittenHeader(w) {
+					s.writeError(w, r, domain.NewAPIError(http.StatusInternalServerError, domain.ErrCodeInternal, "internal server error", nil))
+				}
 			}
 		}()
 		next.ServeHTTP(w, r)
@@ -279,9 +453,7 @@ func (s *Server) withBearerAuth(next http.HandlerFunc, applySyncLimit bool) http
 			return
 		}
 
-		if sr, ok := w.(*statusRecorder); ok {
-			sr.userID = principal.UserID
-		}
+		setLoggedUserID(w, principal.UserID)
 
 		if applySyncLimit {
 			if ok, retryAfter := s.syncUserLimiter.Allow(principal.UserID); !ok {
@@ -330,7 +502,7 @@ func parseIPFromRemoteAddr(raw string) (netip.Addr, bool) {
 		trimmed = host
 	}
 	addr, err := netip.ParseAddr(trimmed)
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return netip.Addr{}, false
 	}
 	return addr.Unmap(), true

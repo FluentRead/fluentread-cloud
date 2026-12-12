@@ -35,11 +35,16 @@ func IsAllowedSlot(slot string) bool {
 }
 
 type User struct {
-	ID                 string    `json:"id"`
-	Email              string    `json:"email"`
-	QuotaBytesOverride *int64    `json:"-"`
-	CreatedAt          time.Time `json:"-"`
-	UpdatedAt          time.Time `json:"-"`
+	ID                 string     `json:"id"`
+	Email              string     `json:"email"`
+	QuotaBytesOverride *int64     `json:"-"`
+	DisabledAt         *time.Time `json:"-"`
+	CreatedAt          time.Time  `json:"-"`
+	UpdatedAt          time.Time  `json:"-"`
+}
+
+func (u User) IsSuspended() bool {
+	return u.DisabledAt != nil
 }
 
 type OTPChallenge struct {
@@ -229,36 +234,53 @@ type AdminTopConsumer struct {
 	VaultVersion int    `json:"vault_version"`
 }
 
+type DBSizeStats struct {
+	MainBytes     int64 `json:"db_main_bytes"`
+	WalBytes      int64 `json:"db_wal_bytes"`
+	ShmBytes      int64 `json:"db_shm_bytes"`
+	FileBytes     int64 `json:"db_file_bytes"`
+	FreelistBytes int64 `json:"db_freelist_bytes"`
+}
+
 type AdminOverviewStats struct {
-	TotalUsers        int64              `json:"total_users"`
-	InitializedVaults int64              `json:"initialized_vaults"`
-	ActiveSessions    int64              `json:"active_sessions"`
-	TotalActiveBytes  int64              `json:"total_active_bytes"`
-	TotalSnapBytes    int64              `json:"total_snapshot_bytes"`
-	TotalStorageBytes int64              `json:"total_storage_bytes"`
-	TotalSlots        int64              `json:"total_slots"`
-	TotalSnapshots    int64              `json:"total_snapshots"`
-	SyncsLast24h      int64              `json:"syncs_last_24h"`
-	DBFileBytes       int64              `json:"db_file_bytes"`
-	TopConsumers      []AdminTopConsumer `json:"top_consumers"`
+	TotalUsers           int64              `json:"total_users"`
+	SuspendedUsers       int64              `json:"suspended_users"`
+	InitializedVaults    int64              `json:"initialized_vaults"`
+	ActiveSessions       int64              `json:"active_sessions"`
+	TotalActiveBytes     int64              `json:"total_active_bytes"`
+	TotalSnapBytes       int64              `json:"total_snapshot_bytes"`
+	TotalStorageBytes    int64              `json:"total_storage_bytes"`
+	TotalSlots           int64              `json:"total_slots"`
+	TotalSnapshots       int64              `json:"total_snapshots"`
+	SyncsLast24h         int64              `json:"syncs_last_24h"`
+	DBFileBytes          int64              `json:"db_file_bytes"`
+	DBMainBytes          int64              `json:"db_main_bytes"`
+	DBWalBytes           int64              `json:"db_wal_bytes"`
+	DBShmBytes           int64              `json:"db_shm_bytes"`
+	DBFreelistBytes      int64              `json:"db_freelist_bytes"`
+	MaxUsers             int                `json:"max_users"`
+	MaxTotalStorageBytes int64              `json:"max_total_storage_bytes"`
+	TopConsumers         []AdminTopConsumer `json:"top_consumers"`
 }
 
 type AdminUserSummary struct {
-	ID                 string  `json:"id"`
-	Email              string  `json:"email"`
-	CreatedAt          string  `json:"created_at"`
-	UpdatedAt          string  `json:"updated_at"`
-	VaultInitialized   bool    `json:"vault_initialized"`
-	VaultVersion       int     `json:"vault_version"`
-	ActiveBytes        int64   `json:"active_bytes"`
-	SnapshotBytes      int64   `json:"snapshot_bytes"`
-	TotalBytes         int64   `json:"total_bytes"`
-	EffectiveQuota     int64   `json:"effective_quota_bytes"`
-	CustomQuotaBytes   *int64  `json:"custom_quota_bytes"`
-	SlotCount          int     `json:"slot_count"`
-	SnapshotCount      int     `json:"snapshot_count"`
-	ActiveSessions     int     `json:"active_sessions"`
-	LastSyncAt         *string `json:"last_sync_at"`
+	ID               string  `json:"id"`
+	Email            string  `json:"email"`
+	Status           string  `json:"status"`
+	DisabledAt       *string `json:"disabled_at"`
+	CreatedAt        string  `json:"created_at"`
+	UpdatedAt        string  `json:"updated_at"`
+	VaultInitialized bool    `json:"vault_initialized"`
+	VaultVersion     int     `json:"vault_version"`
+	ActiveBytes      int64   `json:"active_bytes"`
+	SnapshotBytes    int64   `json:"snapshot_bytes"`
+	TotalBytes       int64   `json:"total_bytes"`
+	EffectiveQuota   int64   `json:"effective_quota_bytes"`
+	CustomQuotaBytes *int64  `json:"custom_quota_bytes"`
+	SlotCount        int     `json:"slot_count"`
+	SnapshotCount    int     `json:"snapshot_count"`
+	ActiveSessions   int     `json:"active_sessions"`
+	LastSyncAt       *string `json:"last_sync_at"`
 }
 
 type AdminSnapshotMeta struct {
@@ -300,12 +322,17 @@ type AdminReclaimableCounts struct {
 }
 
 type AdminStorageStats struct {
-	DBFileBytes       int64                       `json:"db_file_bytes"`
-	TotalActiveBytes  int64                       `json:"total_active_bytes"`
-	TotalSnapBytes    int64                       `json:"total_snapshot_bytes"`
-	TotalStorageBytes int64                       `json:"total_storage_bytes"`
-	TotalSlots        int64                       `json:"total_slots"`
-	TotalSnapshots    int64                       `json:"total_snapshots"`
-	BySlot            []AdminSlotStorageBreakdown `json:"by_slot"`
-	Reclaimable       AdminReclaimableCounts      `json:"reclaimable"`
+	DBFileBytes          int64                       `json:"db_file_bytes"`
+	DBMainBytes          int64                       `json:"db_main_bytes"`
+	DBWalBytes           int64                       `json:"db_wal_bytes"`
+	DBShmBytes           int64                       `json:"db_shm_bytes"`
+	DBFreelistBytes      int64                       `json:"db_freelist_bytes"`
+	MaxTotalStorageBytes int64                       `json:"max_total_storage_bytes"`
+	TotalActiveBytes     int64                       `json:"total_active_bytes"`
+	TotalSnapBytes       int64                       `json:"total_snapshot_bytes"`
+	TotalStorageBytes    int64                       `json:"total_storage_bytes"`
+	TotalSlots           int64                       `json:"total_slots"`
+	TotalSnapshots       int64                       `json:"total_snapshots"`
+	BySlot               []AdminSlotStorageBreakdown `json:"by_slot"`
+	Reclaimable          AdminReclaimableCounts      `json:"reclaimable"`
 }

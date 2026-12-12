@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 
 	"fluentread-cloud/internal/config"
 	"fluentread-cloud/internal/domain"
@@ -600,7 +600,7 @@ func TestSelfServeAccountDeletionErasesAllTablesIncludingOTPChallenges(t *testin
 	}
 
 	// Verify EVERY table in SQLite has 0 remaining rows for this user/email!
-	rawDB, err := sql.Open("sqlite3", h.dbPath)
+	rawDB, err := sql.Open("sqlite", h.dbPath)
 	if err != nil {
 		t.Fatalf("open raw sqlite: %v", err)
 	}
@@ -872,5 +872,82 @@ func TestRateLimitingTrustedProxiesAuthIPAndSyncUser(t *testing.T) {
 	resp, _ = h2.do(http.MethodPost, "/v1/auth/logout", nil, authHeader)
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected /v1/auth/logout to be throttled (429), got %d", resp.StatusCode)
+	}
+}
+
+func TestInstanceStorageCapMaxSlotsReasonAndFixedWidthTimestampOrdering(t *testing.T) {
+	// 1. MaxSlotsPerUser returns 507 QUOTA_EXCEEDED with details.reason == "max_slots_reached".
+	h := newTestHarness(t, func(cfg *config.Config) {
+		cfg.MaxSlotsPerUser = 1
+		cfg.MaxTotalStorageBytes = 1200
+		cfg.MaxUserStorageBytes = 10000
+	})
+	login := h.login("cap@example.com")
+	auth := "Bearer " + login.AccessToken
+	vaultID := "880e8400-e29b-41d4-a716-446655440000"
+
+	resp, _ := h.do(http.MethodPut, "/v1/vault/meta", sampleVaultMeta(vaultID, 1, 1), map[string]string{
+		"Authorization": auth, "If-None-Match": "*",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("init meta: %d", resp.StatusCode)
+	}
+
+	// First slot succeeds (~400B < 1200B).
+	resp, body := h.do(http.MethodPut, "/v1/vault/slots/settings", sampleSlotEnvelope(vaultID, "settings", 1, 1, 64, 0x11), map[string]string{
+		"Authorization": auth, "If-None-Match": "*", "X-Vault-Version": "1",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("slot 1 failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// Second slot hits MaxSlotsPerUser=1 -> 507 QUOTA_EXCEEDED with reason="max_slots_reached".
+	resp, body = h.do(http.MethodPut, "/v1/vault/slots/vocabulary", sampleSlotEnvelope(vaultID, "vocabulary", 1, 1, 64, 0x22), map[string]string{
+		"Authorization": auth, "If-None-Match": "*", "X-Vault-Version": "1",
+	})
+	if resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 max_slots_reached, got %d %s", resp.StatusCode, string(body))
+	}
+	code, details := parseErrCode(t, body)
+	if code != domain.ErrCodeQuotaExceeded || details["reason"] != "max_slots_reached" {
+		t.Fatalf("expected QUOTA_EXCEEDED with reason=max_slots_reached, got code=%s details=%v", code, details)
+	}
+
+	// Second user pushes global storage over MaxTotalStorageBytes=1200 -> 507 INSTANCE_STORAGE_FULL!
+	login2 := h.login("cap2@example.com")
+	auth2 := "Bearer " + login2.AccessToken
+	vaultID2 := "880e8400-e29b-41d4-a716-446655440002"
+	resp, _ = h.do(http.MethodPut, "/v1/vault/meta", sampleVaultMeta(vaultID2, 1, 1), map[string]string{
+		"Authorization": auth2, "If-None-Match": "*",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("init meta 2: %d", resp.StatusCode)
+	}
+	resp, body = h.do(http.MethodPut, "/v1/vault/slots/settings", sampleSlotEnvelope(vaultID2, "settings", 1, 1, 800, 0x33), map[string]string{
+		"Authorization": auth2, "If-None-Match": "*", "X-Vault-Version": "1",
+	})
+	if resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 INSTANCE_STORAGE_FULL, got %d %s", resp.StatusCode, string(body))
+	}
+	code, _ = parseErrCode(t, body)
+	if code != domain.ErrCodeInstanceStorageFull {
+		t.Fatalf("expected INSTANCE_STORAGE_FULL, got %s", code)
+	}
+
+	// 2. Verify fixed-width timestamps in SQLite (whole-second timestamp sorts BEFORE sub-second timestamp!).
+	h.now = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	_ = h.store.RecordAuditLog(context.Background(), domain.AuditLogEntry{Actor: "test", Action: "ts_order", Status: "ok", Detail: "whole"})
+	// Verify sessions created at whole second vs .5s sort in exact chronological order in SQLite.
+	h.now = time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+	_ = h.loginDevice("ts@example.com", "WholeSec")
+	h.now = time.Date(2026, 12, 8, 13, 0, 0, 500_000_000, time.UTC)
+	sHalf := h.loginDevice("ts@example.com", "HalfSec")
+
+	sessions, err := h.store.ListActiveSessions(context.Background(), sHalf.User.ID, h.now)
+	if err != nil || len(sessions) != 2 {
+		t.Fatalf("expected 2 sessions, got %d err=%v", len(sessions), err)
+	}
+	if sessions[0].DeviceName != "HalfSec" || sessions[1].DeviceName != "WholeSec" {
+		t.Fatalf("fixed-width SQLite timestamp ordering broken: got [%s, %s]", sessions[0].DeviceName, sessions[1].DeviceName)
 	}
 }

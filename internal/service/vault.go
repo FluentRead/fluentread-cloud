@@ -87,6 +87,15 @@ func (s *VaultService) ResetVault(ctx context.Context, userID, currentSessionID,
 		return 0, fmt.Errorf("vault reset requires auth service for step-up verification")
 	}
 
+	// Pre-verify vault is initialized and expectedVaultVersion matches BEFORE consuming the step-up OTP.
+	meta, _, err := s.store.GetVaultMeta(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	if meta.VaultVersion != expectedVaultVersion {
+		return 0, domain.ErrVaultVersionMismatch(meta.VaultVersion, meta.NextVaultVersion)
+	}
+
 	email, err := s.auth.VerifyStepUpOTP(ctx, userID, domain.OTPPurposeVaultReset, otpCode)
 	if err != nil {
 		return 0, err
@@ -98,14 +107,25 @@ func (s *VaultService) ResetVault(ctx context.Context, userID, currentSessionID,
 		return 0, err
 	}
 
-	// Best-effort security alert; never fail a completed reset on mailer issues.
+	// Best-effort security alert; dispatch asynchronously in non-test environments so
+	// ResetVault never blocks on slow SMTP/Resend calls or triggers HTTP WriteTimeout.
 	alertMsg := fmt.Sprintf(
 		"Your FluentRead Cloud vault was reset at %s (next vault version: %d).\n\n"+
 			"All encrypted cloud backups were deleted and all other signed-in devices were revoked.\n"+
 			"If you did not perform this action, sign out of all sessions immediately.",
 		now.Format(time.RFC3339), nextVV,
 	)
-	_ = s.auth.SendSecurityAlert(ctx, email, "vault_reset", alertMsg)
+	if s.cfg.Env == config.EnvTest {
+		alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = s.auth.SendSecurityAlert(alertCtx, email, "vault_reset", alertMsg)
+		cancel()
+	} else {
+		go func(toEmail, msg string) {
+			alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = s.auth.SendSecurityAlert(alertCtx, toEmail, "vault_reset", msg)
+		}(email, alertMsg)
+	}
 
 	return nextVV, nil
 }
@@ -160,13 +180,14 @@ func (s *VaultService) PutSlot(
 		IfNoneMatch:         ifNoneMatch,
 		IdempotencyKey:      idemKey,
 		RequestSHA256:       requestSHA256,
-		RawPayload:          canonical,
-		SHA256Hex:           bodySHA256Hex,
-		MaxUserStorageBytes: s.cfg.MaxUserStorageBytes,
-		MaxPayloadBytes:     s.cfg.MaxPayloadBytes,
-		MaxSlotsPerUser:     s.cfg.MaxSlotsPerUser,
-		MaxSnapshotsPerSlot: s.cfg.MaxSnapshotsPerSlot,
-		Now:                 s.now().UTC(),
+		RawPayload:           canonical,
+		SHA256Hex:            bodySHA256Hex,
+		MaxUserStorageBytes:  s.cfg.MaxUserStorageBytes,
+		MaxTotalStorageBytes: s.cfg.MaxTotalStorageBytes,
+		MaxPayloadBytes:      s.cfg.MaxPayloadBytes,
+		MaxSlotsPerUser:      s.cfg.MaxSlotsPerUser,
+		MaxSnapshotsPerSlot:  s.cfg.MaxSnapshotsPerSlot,
+		Now:                  s.now().UTC(),
 	})
 }
 

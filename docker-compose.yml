@@ -26,12 +26,19 @@ services:
       # OPTIONAL: Set a >=24 char secret (`openssl rand -hex 24`) to enable /admin console.
       # Leave empty to keep /api/admin/* completely disabled.
       ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
+      PORTAL_SHOW_ADMIN_LINK: "${PORTAL_SHOW_ADMIN_LINK:-false}"
+
+      # Registration policy: open | allowlist | closed (existing users always allowed).
+      REGISTRATION_MODE: "${REGISTRATION_MODE:-open}"
+      ALLOWED_EMAILS: "${ALLOWED_EMAILS:-}"
+      ALLOWED_EMAIL_DOMAINS: "${ALLOWED_EMAIL_DOMAINS:-}"
 
       # REQUIRED in prod: exact allowed origins (no '*' or 'http://' allowed).
       # Pin your Chrome/Edge/Firefox extension ID(s) or HTTPS origin(s), comma-separated.
       CORS_ORIGINS: "${CORS_ORIGINS:?Set CORS_ORIGINS (e.g. chrome-extension://<id>)}"
 
       # Reverse-proxy CIDR allowlist so X-Forwarded-For is trusted ONLY from your proxy.
+      # Include your Docker bridge gateway subnet (e.g. 172.16.0.0/12) when proxying from the host.
       TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1/32,::1/128}"
 
       # Mailer configuration: "smtp" (recommended for self-hosting) or "resend"
@@ -43,7 +50,9 @@ services:
       SMTP_PASS: "${SMTP_PASS:-}"
       MAILER_API_KEY: "${MAILER_API_KEY:-}"
 
-      # Optional quota & rate-limit tuning (defaults: 1 MiB user quota & max payload)
+      # Optional global capacity, per-user quota & rate-limit tuning (default: 1 MiB per user)
+      MAX_USERS: "${MAX_USERS:-0}"
+      MAX_TOTAL_STORAGE_BYTES: "${MAX_TOTAL_STORAGE_BYTES:-0}"
       MAX_USER_STORAGE_BYTES: "${MAX_USER_STORAGE_BYTES:-1048576}"
       MAX_PAYLOAD_BYTES: "${MAX_PAYLOAD_BYTES:-1048576}"
       MAX_SNAPSHOTS_PER_SLOT: "${MAX_SNAPSHOTS_PER_SLOT:-5}"
@@ -54,6 +63,7 @@ services:
       RATE_LIMIT_OTP_VERIFY_EMAIL_RPM: "${RATE_LIMIT_OTP_VERIFY_EMAIL_RPM:-10}"
       OTP_EMAIL_COOLDOWN_SEC: "${OTP_EMAIL_COOLDOWN_SEC:-60}"
       OTP_EMAIL_MAX_PER_HOUR: "${OTP_EMAIL_MAX_PER_HOUR:-5}"
+      GLOBAL_OTP_MAX_PER_HOUR: "${GLOBAL_OTP_MAX_PER_HOUR:-60}"
     volumes:
       - fluentread_cloud_data:/data
     read_only: true

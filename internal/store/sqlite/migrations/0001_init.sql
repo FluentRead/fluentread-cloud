@@ -4,9 +4,13 @@ CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
     quota_bytes_override INTEGER,
+    disabled_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_users_disabled_at
+    ON users (disabled_at);
 
 CREATE TABLE IF NOT EXISTS otp_challenges (
     id TEXT PRIMARY KEY,
@@ -22,6 +26,9 @@ CREATE TABLE IF NOT EXISTS otp_challenges (
 
 CREATE INDEX IF NOT EXISTS idx_otp_challenges_email_purpose_created
     ON otp_challenges (email, purpose, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_otp_challenges_expires
+    ON otp_challenges (expires_at);
 
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
@@ -40,6 +47,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user_active
 
 CREATE INDEX IF NOT EXISTS idx_sessions_family
     ON sessions (family_id);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_expires
+    ON sessions (expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_revoked
+    ON sessions (revoked_at);
 
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     token_hash TEXT PRIMARY KEY,
@@ -60,6 +73,15 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_session
 
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family
     ON refresh_tokens (family_id);
+
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id
+    ON refresh_tokens (user_id);
+
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires
+    ON refresh_tokens (expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_revoked
+    ON refresh_tokens (revoked_at);
 
 CREATE TABLE IF NOT EXISTS vault_meta (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -91,6 +113,15 @@ CREATE TABLE IF NOT EXISTS vault_blobs (
     PRIMARY KEY (user_id, slot)
 );
 
+CREATE INDEX IF NOT EXISTS idx_vault_blobs_updated_at
+    ON vault_blobs (updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_vault_blobs_slot_size
+    ON vault_blobs (slot, byte_size);
+
+CREATE INDEX IF NOT EXISTS idx_vault_blobs_user_summary
+    ON vault_blobs (user_id, slot, revision, etag, byte_size, updated_at);
+
 CREATE TABLE IF NOT EXISTS vault_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -109,6 +140,12 @@ CREATE INDEX IF NOT EXISTS idx_vault_snapshots_user_slot_id
 
 CREATE INDEX IF NOT EXISTS idx_vault_snapshots_user_id
     ON vault_snapshots (user_id, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_vault_snapshots_slot_size
+    ON vault_snapshots (slot, byte_size);
+
+CREATE INDEX IF NOT EXISTS idx_vault_snapshots_user_id_size
+    ON vault_snapshots (user_id, id, byte_size);
 
 CREATE TABLE IF NOT EXISTS usage_quotas (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -155,3 +192,17 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_created
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_action
     ON audit_logs (action, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id
+    ON audit_logs (action, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_status_id
+    ON audit_logs (status, id DESC);
+
+CREATE TABLE IF NOT EXISTS admin_revoked_sessions (
+    sid TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_revoked_sessions_expires
+    ON admin_revoked_sessions (expires_at);

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,26 +11,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
-	"net/mail"
 	"net/url"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"fluentread-cloud/internal/config"
 	"fluentread-cloud/internal/domain"
+	"fluentread-cloud/internal/mailer"
+	"fluentread-cloud/internal/service"
 	"fluentread-cloud/internal/store"
 )
 
 const (
 	adminSessionCookieName = "fr_admin_session"
+	adminCookiePath        = "/api/admin"
 	adminCSRFHeaderName    = "X-Requested-With"
 	adminCSRFHeaderValue   = "FluentRead-Admin"
 	minCustomQuotaBytes    = 64 * 1024          // 64 KiB
 	maxCustomQuotaBytes    = 1024 * 1024 * 1024 // 1 GiB
+	auditTimeLayout        = "2006-01-02T15:04:05.000000000Z"
 )
 
 type adminSessionPayload struct {
@@ -38,48 +44,28 @@ type adminSessionPayload struct {
 	Iat int64  `json:"iat"`
 }
 
-type adminRevocationStore struct {
-	mu      sync.Mutex
-	revoked map[string]time.Time
+// optionalNullableInt64 distinguishes an omitted JSON key from an explicit null or integer value.
+type optionalNullableInt64 struct {
+	Set bool
+	Val *int64
 }
 
-func newAdminRevocationStore() *adminRevocationStore {
-	return &adminRevocationStore{revoked: make(map[string]time.Time)}
-}
-
-func (r *adminRevocationStore) Revoke(sid string, exp time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := time.Now().UTC()
-	for k, v := range r.revoked {
-		if now.After(v) {
-			delete(r.revoked, k)
-		}
+func (o *optionalNullableInt64) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if strings.TrimSpace(string(data)) == "null" {
+		o.Val = nil
+		return nil
 	}
-	r.revoked[sid] = exp
-}
-
-func (r *adminRevocationStore) IsRevoked(sid string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	exp, ok := r.revoked[sid]
-	if !ok {
-		return false
+	var v int64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
 	}
-	if time.Now().UTC().After(exp) {
-		delete(r.revoked, sid)
-		return false
-	}
-	return true
+	o.Val = &v
+	return nil
 }
 
 func (s *Server) adminEnabled() bool {
 	return strings.TrimSpace(s.cfg.AdminToken) != ""
-}
-
-func (s *Server) adminSigningKey() []byte {
-	sum := sha256.Sum256([]byte(s.cfg.JWTSecret + "|admin-session-v1|" + s.cfg.AdminToken))
-	return sum[:]
 }
 
 func (s *Server) verifyAdminToken(candidate string) bool {
@@ -89,6 +75,40 @@ func (s *Server) verifyAdminToken(candidate string) bool {
 	a := sha256.Sum256([]byte(strings.TrimSpace(candidate)))
 	b := sha256.Sum256([]byte(strings.TrimSpace(s.cfg.AdminToken)))
 	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
+}
+
+func (s *Server) isTrustedForwardedHTTPS(r *http.Request) bool {
+	if len(s.trustedProxies) == 0 {
+		return false
+	}
+	remoteAddr, ok := parseIPFromRemoteAddr(r.RemoteAddr)
+	if !ok || !isTrustedIP(remoteAddr, s.trustedProxies) {
+		return false
+	}
+	xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(xfp, ','); idx >= 0 {
+		xfp = strings.TrimSpace(xfp[:idx])
+	}
+	return strings.EqualFold(xfp, "https")
+}
+
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r != nil && r.TLS != nil {
+		return true
+	}
+	if r != nil && s.isTrustedForwardedHTTPS(r) {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfg.PublicURL)), "https://")
+}
+
+func (s *Server) requestWireScheme(r *http.Request) string {
+	if r != nil {
+		if r.TLS != nil || s.isTrustedForwardedHTTPS(r) || strings.EqualFold(r.URL.Scheme, "https") {
+			return "https"
+		}
+	}
+	return "http"
 }
 
 func (s *Server) issueAdminCookieValue(now time.Time) (string, adminSessionPayload, error) {
@@ -110,7 +130,7 @@ func (s *Server) issueAdminCookieValue(now time.Time) (string, adminSessionPaylo
 		return "", adminSessionPayload{}, err
 	}
 	encPayload := base64.RawURLEncoding.EncodeToString(raw)
-	mac := hmac.New(sha256.New, s.adminSigningKey())
+	mac := hmac.New(sha256.New, s.adminSignKey)
 	mac.Write([]byte(encPayload))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return encPayload + "." + sig, p, nil
@@ -128,7 +148,7 @@ func (s *Server) parseAdminCookie(r *http.Request) (adminSessionPayload, bool) {
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return adminSessionPayload{}, false
 	}
-	mac := hmac.New(sha256.New, s.adminSigningKey())
+	mac := hmac.New(sha256.New, s.adminSignKey)
 	mac.Write([]byte(parts[0]))
 	expectedSig := mac.Sum(nil)
 
@@ -144,34 +164,56 @@ func (s *Server) parseAdminCookie(r *http.Request) (adminSessionPayload, bool) {
 	if err := json.Unmarshal(raw, &p); err != nil || p.SID == "" {
 		return adminSessionPayload{}, false
 	}
-	if time.Now().UTC().Unix() >= p.Exp {
+	now := time.Now().UTC()
+	if now.Unix() >= p.Exp {
 		return adminSessionPayload{}, false
 	}
-	if s.adminRevoked != nil && s.adminRevoked.IsRevoked(p.SID) {
+	revoked, err := s.store.IsAdminSessionRevoked(r.Context(), p.SID, now)
+	if err != nil || revoked {
 		return adminSessionPayload{}, false
 	}
 	return p, true
 }
 
-func (s *Server) setAdminCookie(w http.ResponseWriter, value string, maxAgeSec int) {
+func (s *Server) setAdminCookie(w http.ResponseWriter, r *http.Request, value string, maxAgeSec int) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminSessionCookieName,
 		Value:    value,
-		Path:     "/",
+		Path:     adminCookiePath,
 		HttpOnly: true,
-		Secure:   s.cfg.Env == config.EnvProd,
+		Secure:   s.cfg.Env == config.EnvProd || s.isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   maxAgeSec,
 	})
+}
+
+func (s *Server) checkAdminReadOrigin(r *http.Request) error {
+	if secFetch := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secFetch != "" {
+		if strings.EqualFold(secFetch, "cross-site") {
+			return domain.ErrForbidden("cross-site admin requests are forbidden")
+		}
+	}
+	return nil
 }
 
 func (s *Server) checkAdminCSRF(r *http.Request) error {
 	if r.Header.Get(adminCSRFHeaderName) != adminCSRFHeaderValue {
 		return domain.ErrForbidden("missing required X-Requested-With header")
 	}
+	if secFetch := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secFetch != "" {
+		if !strings.EqualFold(secFetch, "same-origin") {
+			return domain.ErrForbidden("cross-origin admin mutations are forbidden")
+		}
+	}
+	expectedScheme := s.requestWireScheme(r)
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) || !strings.EqualFold(u.Scheme, expectedScheme) {
+			return domain.ErrForbidden("cross-origin admin mutations are forbidden")
+		}
+	} else if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		u, err := url.Parse(referer)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) || !strings.EqualFold(u.Scheme, expectedScheme) {
 			return domain.ErrForbidden("cross-origin admin mutations are forbidden")
 		}
 	}
@@ -189,6 +231,11 @@ func (s *Server) withAdminAuth(next http.HandlerFunc, requireCSRF bool) http.Han
 				s.writeError(w, r, err)
 				return
 			}
+		} else {
+			if err := s.checkAdminReadOrigin(r); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
 		}
 		if _, ok := s.parseAdminCookie(r); !ok {
 			s.writeError(w, r, domain.ErrUnauthorized("admin authentication required"))
@@ -200,7 +247,7 @@ func (s *Server) withAdminAuth(next http.HandlerFunc, requireCSRF bool) http.Han
 
 func (s *Server) recordAudit(r *http.Request, actor, action, target, status, detail string) {
 	_ = s.store.RecordAuditLog(r.Context(), domain.AuditLogEntry{
-		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		CreatedAt: time.Now().UTC().Format(auditTimeLayout),
 		Actor:     actor,
 		Action:    action,
 		Target:    target,
@@ -214,25 +261,30 @@ func maskEmailAddress(email string) string {
 	if len(parts) != 2 || parts[0] == "" {
 		return "***"
 	}
-	local := parts[0]
+	local := []rune(parts[0])
 	if len(local) <= 2 {
-		return local[:1] + "***@" + parts[1]
+		return string(local[:1]) + "***@" + parts[1]
 	}
-	return local[:2] + "***@" + parts[1]
+	return string(local[:2]) + "***@" + parts[1]
 }
 
 // --- Public Instance Info (Safe Non-Sensitive Portal Metadata) ---
 
-func (s *Server) handlePublicInfo(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePublicInfo(w http.ResponseWriter, _ *http.Request) {
+	regMode := s.cfg.RegistrationMode
+	if regMode == "" {
+		regMode = config.RegistrationOpen
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "ok",
-		"site_name":      s.cfg.SiteName,
-		"version":        s.cfg.Version,
-		"env":            s.cfg.Env,
-		"public_url":     s.cfg.PublicURL,
-		"admin_enabled":  s.adminEnabled(),
-		"zero_knowledge": true,
-		"mailer_mode":    s.cfg.MailerMode,
+		"status":            "ok",
+		"site_name":         s.cfg.SiteName,
+		"version":           s.cfg.Version,
+		"env":               s.cfg.Env,
+		"public_url":        s.cfg.PublicURL,
+		"admin_enabled":     s.adminEnabled(),
+		"show_admin_link":   s.cfg.PortalShowAdminLink,
+		"registration_mode": regMode,
+		"zero_knowledge":    true,
 		"limits": map[string]any{
 			"max_user_storage_bytes": s.cfg.MaxUserStorageBytes,
 			"max_payload_bytes":      s.cfg.MaxPayloadBytes,
@@ -246,6 +298,20 @@ func (s *Server) handlePublicInfo(w http.ResponseWriter, r *http.Request) {
 // --- Admin Authentication ---
 
 func (s *Server) handleAdminSession(w http.ResponseWriter, r *http.Request) {
+	if err := s.checkAdminReadOrigin(r); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	ip := s.clientIP(r)
+	if ok, retryAfter := s.adminSessionLimiter.Allow(ip); !ok {
+		sec := int(retryAfter.Seconds())
+		if sec < 1 {
+			sec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		s.writeError(w, r, domain.ErrRateLimited(sec))
+		return
+	}
 	if !s.adminEnabled() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"admin_enabled": false,
@@ -277,6 +343,20 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+
+	// Global + per-IP brute-force limiters; NEVER write SQLite audit_logs on 429 (prevents write-lock DoS).
+	if ok, retryAfter := s.adminLoginGlobalLimiter.Allow("global"); !ok {
+		sec := int(retryAfter.Seconds())
+		if sec < 1 {
+			sec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		if s.logger != nil {
+			s.logger.Warn("admin_login_rate_limited", slog.String("scope", "global"), slog.Int("retry_after_sec", sec))
+		}
+		s.writeError(w, r, domain.ErrRateLimited(sec))
+		return
+	}
 	ip := s.clientIP(r)
 	if ok, retryAfter := s.adminLoginLimiter.Allow(ip); !ok {
 		sec := int(retryAfter.Seconds())
@@ -284,7 +364,9 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 			sec = 1
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(sec))
-		s.recordAudit(r, "admin", "admin_login", "console", "rate_limited", "brute-force rate limit triggered")
+		if s.logger != nil {
+			s.logger.Warn("admin_login_rate_limited", slog.String("scope", "ip"), slog.Int("retry_after_sec", sec))
+		}
 		s.writeError(w, r, domain.ErrRateLimited(sec))
 		return
 	}
@@ -309,7 +391,7 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	maxAge := int(payload.Exp - now.Unix())
-	s.setAdminCookie(w, cookieVal, maxAge)
+	s.setAdminCookie(w, r, cookieVal, maxAge)
 	s.recordAudit(r, "admin", "admin_login", "console", "ok", "admin session established")
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -323,11 +405,11 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if p, ok := s.parseAdminCookie(r); ok && s.adminRevoked != nil {
-		s.adminRevoked.Revoke(p.SID, time.Unix(p.Exp, 0).UTC())
+	if p, ok := s.parseAdminCookie(r); ok {
+		_ = s.store.RevokeAdminSession(r.Context(), p.SID, time.Unix(p.Exp, 0).UTC())
 		s.recordAudit(r, "admin", "admin_logout", "console", "ok", "admin session revoked")
 	}
-	s.setAdminCookie(w, "", -1)
+	s.setAdminCookie(w, r, "", -1)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -340,22 +422,32 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	stats.MaxUsers = s.cfg.MaxUsers
+	stats.MaxTotalStorageBytes = s.cfg.MaxTotalStorageBytes
+
+	regMode := s.cfg.RegistrationMode
+	if regMode == "" {
+		regMode = config.RegistrationOpen
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stats": stats,
 		"runtime": map[string]any{
-			"version":        s.cfg.Version,
-			"env":            s.cfg.Env,
-			"site_name":      s.cfg.SiteName,
-			"go_version":     runtime.Version(),
-			"uptime_sec":     int64(time.Since(s.startedAt).Seconds()),
-			"mailer_mode":    s.cfg.MailerMode,
-			"default_quota":  s.cfg.MaxUserStorageBytes,
-			"zero_knowledge": true,
+			"version":           s.cfg.Version,
+			"env":               s.cfg.Env,
+			"site_name":         s.cfg.SiteName,
+			"go_version":        runtime.Version(),
+			"uptime_sec":        int64(time.Since(s.startedAt).Seconds()),
+			"mailer_mode":       s.cfg.MailerMode,
+			"default_quota":     s.cfg.MaxUserStorageBytes,
+			"registration_mode": regMode,
+			"zero_knowledge":    true,
 		},
 		"security": map[string]any{
 			"zero_knowledge_e2ee": true,
 			"secure_delete":       true,
 			"hsts_enabled":        s.cfg.Env == config.EnvProd,
+			"https_request":       s.isHTTPSRequest(r),
 			"trusted_proxies":     len(s.cfg.TrustedProxies),
 			"cors_origins":        len(s.cfg.CORSOrigins),
 			"janitor_enabled":     s.cfg.Env != config.EnvTest && s.cfg.JanitorInterval > 0,
@@ -365,10 +457,11 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// --- Admin Users & Per-User Quota Management ---
+// --- Admin Users, Status, Sessions, Vault Reset & Per-User Quota Management ---
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	filter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("filter")))
 	page := parsePositiveInt(r.URL.Query().Get("page"), 1)
 	limit := parsePositiveInt(r.URL.Query().Get("limit"), 20)
 	if limit > 100 {
@@ -376,7 +469,7 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	offset := (page - 1) * limit
 
-	users, total, err := s.store.ListAdminUsers(r.Context(), q, limit, offset, time.Now().UTC(), s.cfg.MaxUserStorageBytes)
+	users, total, err := s.store.ListAdminUsers(r.Context(), q, filter, limit, offset, time.Now().UTC(), s.cfg.MaxUserStorageBytes)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -415,14 +508,18 @@ func (s *Server) handleAdminUpdateUserQuota(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var req struct {
-		QuotaBytes *int64 `json:"quota_bytes"`
+		QuotaBytes optionalNullableInt64 `json:"quota_bytes"`
 	}
 	if err := decodeJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	if req.QuotaBytes != nil {
-		if *req.QuotaBytes < minCustomQuotaBytes || *req.QuotaBytes > maxCustomQuotaBytes {
+	if !req.QuotaBytes.Set {
+		s.writeError(w, r, domain.ErrInvalidRequest("quota_bytes field is required (integer or null)", nil))
+		return
+	}
+	if req.QuotaBytes.Val != nil {
+		if *req.QuotaBytes.Val < minCustomQuotaBytes || *req.QuotaBytes.Val > maxCustomQuotaBytes {
 			s.writeError(w, r, domain.ErrInvalidRequest(
 				fmt.Sprintf("quota_bytes must be between %d (64 KiB) and %d (1 GiB), or null to use server default", minCustomQuotaBytes, maxCustomQuotaBytes),
 				nil,
@@ -441,23 +538,82 @@ func (s *Server) handleAdminUpdateUserQuota(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := s.store.SetUserQuotaOverride(r.Context(), userID, req.QuotaBytes, time.Now().UTC()); err != nil {
+	if err := s.store.SetUserQuotaOverride(r.Context(), userID, req.QuotaBytes.Val, time.Now().UTC()); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 
 	detailStr := "reset to server default"
 	effective := s.cfg.MaxUserStorageBytes
-	if req.QuotaBytes != nil {
-		effective = *req.QuotaBytes
-		detailStr = fmt.Sprintf("custom quota set to %d bytes", *req.QuotaBytes)
+	if req.QuotaBytes.Val != nil {
+		effective = *req.QuotaBytes.Val
+		detailStr = fmt.Sprintf("custom quota set to %d bytes", *req.QuotaBytes.Val)
 	}
 	s.recordAudit(r, "admin", "admin_quota_update", maskEmailAddress(user.Email), "ok", detailStr)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user_id":               userID,
-		"custom_quota_bytes":    req.QuotaBytes,
+		"custom_quota_bytes":    req.QuotaBytes.Val,
 		"effective_quota_bytes": effective,
+	})
+}
+
+func (s *Server) handleAdminUpdateUserStatus(w http.ResponseWriter, r *http.Request) {
+	userID := strings.TrimSpace(r.PathValue("id"))
+	if userID == "" {
+		s.writeError(w, r, domain.ErrInvalidRequest("user id is required", nil))
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if err := decodeJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	if status != "active" && status != "suspended" {
+		s.writeError(w, r, domain.ErrInvalidRequest(`status must be "active" or "suspended"`, nil))
+		return
+	}
+
+	user, err := s.store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, r, domain.ErrNotFound("user not found"))
+			return
+		}
+		s.writeError(w, r, err)
+		return
+	}
+
+	suspended := status == "suspended"
+	disabledAt, err := s.store.SetUserSuspended(r.Context(), userID, suspended, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, r, domain.ErrNotFound("user not found"))
+			return
+		}
+		s.writeError(w, r, err)
+		return
+	}
+
+	var disabledAtStr *string
+	if disabledAt != nil {
+		v := disabledAt.UTC().Format(auditTimeLayout)
+		disabledAtStr = &v
+	}
+
+	if suspended {
+		s.recordAudit(r, "admin", "admin_suspend_user", maskEmailAddress(user.Email), "ok", "account suspended and active sessions revoked")
+	} else {
+		s.recordAudit(r, "admin", "admin_unsuspend_user", maskEmailAddress(user.Email), "ok", "account re-enabled")
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user_id":     userID,
+		"status":      status,
+		"disabled_at": disabledAtStr,
 	})
 }
 
@@ -484,6 +640,102 @@ func (s *Server) handleAdminRevokeUserSessions(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user_id": userID,
 		"revoked": true,
+	})
+}
+
+func (s *Server) handleAdminRevokeSingleSession(w http.ResponseWriter, r *http.Request) {
+	userID := strings.TrimSpace(r.PathValue("id"))
+	sessionID := strings.TrimSpace(r.PathValue("sessionId"))
+	if userID == "" || sessionID == "" {
+		s.writeError(w, r, domain.ErrInvalidRequest("user id and session id are required", nil))
+		return
+	}
+	user, err := s.store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, r, domain.ErrNotFound("user not found"))
+			return
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.store.RevokeSessionForUser(r.Context(), userID, sessionID, time.Now().UTC()); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, r, domain.ErrNotFound("session not found"))
+			return
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, "admin", "admin_revoke_session", maskEmailAddress(user.Email), "ok", "single device session revoked")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAdminResetUserVault(w http.ResponseWriter, r *http.Request) {
+	userID := strings.TrimSpace(r.PathValue("id"))
+	if userID == "" {
+		s.writeError(w, r, domain.ErrInvalidRequest("user id is required", nil))
+		return
+	}
+	var req struct {
+		ConfirmEmail string `json:"confirm_email"`
+	}
+	if err := decodeJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+
+	user, err := s.store.GetUserByID(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, r, domain.ErrNotFound("user not found"))
+			return
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.ConfirmEmail), user.Email) {
+		s.writeError(w, r, domain.ErrInvalidRequest("confirm_email does not match target user email", nil))
+		return
+	}
+
+	meta, _, err := s.store.GetVaultMeta(r.Context(), user.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+
+	now := time.Now().UTC()
+	// Empty keepSessionID revokes ALL active sessions for the user.
+	nextVV, err := s.store.ResetVault(r.Context(), user.ID, "", meta.VaultVersion, now)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+
+	alertMsg := fmt.Sprintf(
+		"Your FluentRead Cloud vault was reset by a server administrator at %s (next vault version: %d).\n\n"+
+			"All encrypted cloud backups were deleted and all active sessions were revoked.\n"+
+			"Sign in again to initialize a fresh vault.",
+		now.Format(time.RFC3339), nextVV,
+	)
+	if s.cfg.Env == config.EnvTest {
+		alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = s.auth.SendSecurityAlert(alertCtx, user.Email, "vault_reset", alertMsg)
+		cancel()
+	} else {
+		go func(toEmail, msg string) {
+			alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = s.auth.SendSecurityAlert(alertCtx, toEmail, "vault_reset", msg)
+		}(user.Email, alertMsg)
+	}
+
+	s.recordAudit(r, "admin", "admin_reset_vault", maskEmailAddress(user.Email), "ok", fmt.Sprintf("vault wiped and all sessions revoked (next_vv=%d)", nextVV))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user_id":            user.ID,
+		"reset":              true,
+		"next_vault_version": nextVV,
 	})
 }
 
@@ -518,6 +770,7 @@ func (s *Server) handleAdminStorage(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	stats.MaxTotalStorageBytes = s.cfg.MaxTotalStorageBytes
 	writeJSON(w, http.StatusOK, stats)
 }
 
@@ -527,7 +780,7 @@ func (s *Server) handleAdminRunGC(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	totalPurged := stats.OTPChallengesDeleted + stats.SessionsDeleted + stats.RefreshTokensDeleted + stats.IdempotencyKeysDeleted + stats.GraceTokensScrubbed + stats.AuditLogsDeleted
+	totalPurged := stats.OTPChallengesDeleted + stats.SessionsDeleted + stats.RefreshTokensDeleted + stats.IdempotencyKeysDeleted + stats.GraceTokensScrubbed + stats.AuditLogsDeleted + stats.AdminRevokedDeleted
 	s.recordAudit(r, "admin", "admin_gc_run", "sqlite", "ok", fmt.Sprintf("reclaimed %d expired rows", totalPurged))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"reclaimed": stats,
@@ -535,10 +788,71 @@ func (s *Server) handleAdminRunGC(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleAdminCheckpointWAL(w http.ResponseWriter, r *http.Request) {
+	sizes, err := s.store.CheckpointWAL(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, "admin", "admin_wal_checkpoint", "sqlite", "ok", fmt.Sprintf("main=%d wal=%d", sizes.MainBytes, sizes.WalBytes))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"db_main_bytes":     sizes.MainBytes,
+		"db_wal_bytes":      sizes.WalBytes,
+		"db_shm_bytes":      sizes.ShmBytes,
+		"db_file_bytes":     sizes.FileBytes,
+		"db_freelist_bytes": sizes.FreelistBytes,
+		"ran_at":            time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleAdminBackupDB(w http.ResponseWriter, r *http.Request) {
+	tmpFile, err := os.CreateTemp("", "fluentread-backup-*.db")
+	if err != nil {
+		s.writeError(w, r, fmt.Errorf("create backup temp path: %w", err))
+		return
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	// SQLite VACUUM INTO requires the destination file to not exist.
+	_ = os.Remove(tmpPath)
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+
+	if err := s.store.BackupToFile(r.Context(), tmpPath); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		s.writeError(w, r, fmt.Errorf("open backup snapshot: %w", err))
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		s.writeError(w, r, fmt.Errorf("stat backup snapshot: %w", err))
+		return
+	}
+
+	s.recordAudit(r, "admin", "admin_db_backup", "sqlite", "ok", fmt.Sprintf("downloaded %d byte backup", info.Size()))
+
+	filename := fmt.Sprintf("fluentread-cloud-backup-%s.db", time.Now().UTC().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/vnd.sqlite3")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
+}
+
 // --- Admin Audit Log, Sanitized Runtime Config & Mailer Test ---
 
 func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
 	action := strings.TrimSpace(r.URL.Query().Get("action"))
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	page := parsePositiveInt(r.URL.Query().Get("page"), 1)
 	limit := parsePositiveInt(r.URL.Query().Get("limit"), 25)
 	if limit > 100 {
@@ -546,7 +860,7 @@ func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	offset := (page - 1) * limit
 
-	entries, total, err := s.store.ListAuditLogs(r.Context(), action, limit, offset)
+	entries, total, err := s.store.ListAuditLogs(r.Context(), action, status, limit, offset)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -559,7 +873,7 @@ func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 	corsList := s.cfg.CORSOrigins
 	if corsList == nil {
 		corsList = []string{}
@@ -568,22 +882,36 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	if proxyList == nil {
 		proxyList = []string{}
 	}
+	domainList := s.cfg.AllowedEmailDomains
+	if domainList == nil {
+		domainList = []string{}
+	}
+	regMode := s.cfg.RegistrationMode
+	if regMode == "" {
+		regMode = config.RegistrationOpen
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"runtime": map[string]any{
-			"env":                s.cfg.Env,
-			"version":            s.cfg.Version,
-			"site_name":          s.cfg.SiteName,
-			"public_url":         s.cfg.PublicURL,
-			"http_addr":          s.cfg.HTTPAddr,
-			"db_dsn_kind":        dbDSNKind(s.cfg.DBDSN),
-			"janitor_interval_m": int(s.cfg.JanitorInterval.Minutes()),
+			"env":                   s.cfg.Env,
+			"version":               s.cfg.Version,
+			"site_name":             s.cfg.SiteName,
+			"public_url":            s.cfg.PublicURL,
+			"http_addr":             s.cfg.HTTPAddr,
+			"db_dsn_kind":           dbDSNKind(s.cfg.DBDSN),
+			"janitor_interval_m":    int(s.cfg.JanitorInterval.Minutes()),
+			"registration_mode":     regMode,
+			"show_admin_link":       s.cfg.PortalShowAdminLink,
+			"allowed_emails_count":  len(s.cfg.AllowedEmails),
+			"allowed_email_domains": domainList,
 		},
 		"quotas": map[string]any{
-			"max_user_storage_bytes": s.cfg.MaxUserStorageBytes,
-			"max_payload_bytes":      s.cfg.MaxPayloadBytes,
-			"max_snapshots_per_slot": s.cfg.MaxSnapshotsPerSlot,
-			"max_slots_per_user":     s.cfg.MaxSlotsPerUser,
-			"max_sessions_per_user":  s.cfg.MaxSessionsPerUser,
+			"max_users":               s.cfg.MaxUsers,
+			"max_total_storage_bytes": s.cfg.MaxTotalStorageBytes,
+			"max_user_storage_bytes":  s.cfg.MaxUserStorageBytes,
+			"max_payload_bytes":       s.cfg.MaxPayloadBytes,
+			"max_snapshots_per_slot":  s.cfg.MaxSnapshotsPerSlot,
+			"max_slots_per_user":      s.cfg.MaxSlotsPerUser,
+			"max_sessions_per_user":   s.cfg.MaxSessionsPerUser,
 		},
 		"rate_limits": map[string]any{
 			"auth_ip_rpm":          s.cfg.RateLimitAuthIPRPM,
@@ -591,6 +919,7 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 			"otp_verify_email_rpm": s.cfg.RateLimitOTPVerifyEmailRPM,
 			"otp_email_cooldown_s": int(s.cfg.OTPEmailCooldown.Seconds()),
 			"otp_email_max_hour":   s.cfg.OTPEmailMaxPerHour,
+			"global_otp_max_hour":  s.cfg.GlobalOTPMaxPerHour,
 		},
 		"network": map[string]any{
 			"cors_origins":    corsList,
@@ -634,9 +963,8 @@ func (s *Server) handleAdminMailerTest(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	trimmed := strings.ToLower(strings.TrimSpace(req.Email))
-	addr, err := mail.ParseAddress(trimmed)
-	if err != nil || addr.Address != trimmed || !strings.Contains(trimmed, "@") {
+	normalized, err := service.NormalizeEmail(req.Email)
+	if err != nil {
 		s.writeError(w, r, domain.ErrInvalidEmail("invalid recipient email address"))
 		return
 	}
@@ -646,17 +974,18 @@ func (s *Server) handleAdminMailerTest(w http.ResponseWriter, r *http.Request) {
 			"Your email delivery pipeline is working properly for passwordless OTP sign-in and security alerts.",
 		s.cfg.SiteName, s.cfg.MailerMode, time.Now().UTC().Format(time.RFC3339),
 	)
-	if err := s.auth.SendSecurityAlert(r.Context(), trimmed, "mailer_test", msg); err != nil {
-		s.recordAudit(r, "admin", "mailer_test", maskEmailAddress(trimmed), "failed", err.Error())
-		s.writeError(w, r, domain.NewAPIError(http.StatusBadGateway, "MAILER_DELIVERY_FAILED", "failed to deliver test email: "+err.Error(), nil))
+	if err := s.auth.SendSecurityAlert(r.Context(), normalized, "mailer_test", msg); err != nil {
+		safeReason := mailer.SanitizeError(err)
+		s.recordAudit(r, "admin", "mailer_test", maskEmailAddress(normalized), "failed", safeReason)
+		s.writeError(w, r, domain.NewAPIError(http.StatusBadGateway, "MAILER_DELIVERY_FAILED", "failed to deliver test email: "+safeReason, nil))
 		return
 	}
 
-	s.recordAudit(r, "admin", "mailer_test", maskEmailAddress(trimmed), "ok", "mode="+s.cfg.MailerMode)
+	s.recordAudit(r, "admin", "mailer_test", maskEmailAddress(normalized), "ok", "mode="+s.cfg.MailerMode)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sent":        true,
 		"mailer_mode": s.cfg.MailerMode,
-		"to":          trimmed,
+		"to":          normalized,
 	})
 }
 

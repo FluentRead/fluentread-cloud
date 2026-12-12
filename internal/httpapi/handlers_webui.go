@@ -1,32 +1,55 @@
 package httpapi
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io/fs"
 	"net/http"
 	"os"
 	"path"
 	"strings"
 
+	"fluentread-cloud/internal/config"
 	"fluentread-cloud/internal/domain"
 	"fluentread-cloud/web"
 )
 
-const webUICSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+const webUICSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
-func resolveWebDistFS() fs.FS {
+func resolveWebDistFS(env string) fs.FS {
 	if embedded, err := web.DistFS(); err == nil {
 		if f, err := embedded.Open("index.html"); err == nil {
 			_ = f.Close()
 			return embedded
 		}
 	}
-	// Fallback for local dev when assets were built to ./web/dist after compiling Go.
-	diskFS := os.DirFS("web/dist")
-	if f, err := diskFS.Open("index.html"); err == nil {
-		_ = f.Close()
-		return diskFS
+	// Disk fallback is strictly restricted to APP_ENV=dev so production never serves loose disk files.
+	if env == config.EnvDev {
+		diskFS := os.DirFS("web/dist")
+		if f, err := diskFS.Open("index.html"); err == nil {
+			_ = f.Close()
+			return diskFS
+		}
 	}
 	return nil
+}
+
+func hasHiddenPathSegment(p string) bool {
+	trimmed := strings.TrimPrefix(p, "/")
+	if trimmed == "" {
+		return false
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func computeETag(b []byte) string {
+	sum := sha256.Sum256(b)
+	return `"` + hex.EncodeToString(sum[:12]) + `"`
 }
 
 func (s *Server) handleWebUI(w http.ResponseWriter, r *http.Request) {
@@ -40,12 +63,22 @@ func (s *Server) handleWebUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Block any path segment starting with "." (e.g., /.gitkeep, /.env, /.well-known/..).
+	if hasHiddenPathSegment(r.URL.Path) || hasHiddenPathSegment(path.Clean("/"+r.URL.Path)) {
+		http.NotFound(w, r)
+		return
+	}
+
 	w.Header().Set("Content-Security-Policy", webUICSP)
 	w.Header().Set("X-Frame-Options", "DENY")
 
 	dist := s.webDistFS
-	if dist == nil {
-		dist = resolveWebDistFS()
+	fileSrv := s.webFileServer
+	if dist == nil && s.cfg.Env == config.EnvDev {
+		dist = resolveWebDistFS(s.cfg.Env)
+		if dist != nil {
+			fileSrv = http.FileServer(http.FS(dist))
+		}
 	}
 	if dist == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -70,20 +103,32 @@ func (s *Server) handleWebUI(w http.ResponseWriter, r *http.Request) {
 				} else {
 					w.Header().Set("Cache-Control", "no-cache")
 				}
-				http.FileServer(http.FS(dist)).ServeHTTP(w, r)
+				fileSrv.ServeHTTP(w, r)
 				return
 			}
 		}
 	}
 
-	// SPA history fallback -> index.html
-	indexBytes, err := fs.ReadFile(dist, "index.html")
-	if err != nil {
-		s.writeError(w, r, domain.NewAPIError(http.StatusInternalServerError, domain.ErrCodeInternal, "web console index unavailable", nil))
-		return
+	// SPA history fallback -> index.html with ETag / 304 Not Modified support.
+	indexBytes := s.webIndexBytes
+	indexETag := s.webIndexETag
+	if len(indexBytes) == 0 || s.cfg.Env == config.EnvDev {
+		b, err := fs.ReadFile(dist, "index.html")
+		if err != nil {
+			s.writeError(w, r, domain.NewAPIError(http.StatusInternalServerError, domain.ErrCodeInternal, "web console index unavailable", nil))
+			return
+		}
+		indexBytes = b
+		indexETag = computeETag(b)
 	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", indexETag)
+	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), indexETag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(indexBytes)

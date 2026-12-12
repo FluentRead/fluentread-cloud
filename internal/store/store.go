@@ -29,26 +29,28 @@ type PurgeStats struct {
 	IdempotencyKeysDeleted int64 `json:"idempotency_keys_deleted"`
 	GraceTokensScrubbed    int64 `json:"grace_tokens_scrubbed"`
 	AuditLogsDeleted       int64 `json:"audit_logs_deleted"`
+	AdminRevokedDeleted    int64 `json:"admin_revoked_deleted,omitempty"`
 }
 
 // PutSlotParams holds validated inputs for an atomic slot write transaction.
 type PutSlotParams struct {
-	UserID              string
-	Slot                string
-	VaultVersion        int
-	VaultID             string
-	Revision            int
-	IfMatch             string
-	IfNoneMatch         string
-	IdempotencyKey      string
-	RequestSHA256       string
-	RawPayload          []byte
-	SHA256Hex           string
-	MaxUserStorageBytes int64
-	MaxPayloadBytes     int64
-	MaxSlotsPerUser     int
-	MaxSnapshotsPerSlot int
-	Now                 time.Time
+	UserID               string
+	Slot                 string
+	VaultVersion         int
+	VaultID              string
+	Revision             int
+	IfMatch              string
+	IfNoneMatch          string
+	IdempotencyKey       string
+	RequestSHA256        string
+	RawPayload           []byte
+	SHA256Hex            string
+	MaxUserStorageBytes  int64
+	MaxTotalStorageBytes int64
+	MaxPayloadBytes      int64
+	MaxSlotsPerUser      int
+	MaxSnapshotsPerSlot  int
+	Now                  time.Time
 }
 
 // PutSlotResult is returned on successful atomic slot write (or idempotent replay).
@@ -96,6 +98,7 @@ type RotateRefreshOutcome struct {
 	GraceHit          bool
 	GraceNextTokenEnc string
 	ReplayDetected    bool
+	RefreshExpiresAt  time.Time
 }
 
 // Store defines the persistence contract implemented by SQLite (and swappable in Phase 2).
@@ -109,6 +112,9 @@ type Store interface {
 
 	UpsertUserByEmail(ctx context.Context, id, email string, now time.Time) (domain.User, error)
 	GetUserByID(ctx context.Context, userID string) (domain.User, error)
+	GetUserByEmail(ctx context.Context, email string) (domain.User, error)
+	CountUsers(ctx context.Context) (int64, error)
+	SetUserSuspended(ctx context.Context, userID string, suspended bool, now time.Time) (*time.Time, error)
 	DeleteUserAccount(ctx context.Context, userID, email string) error
 
 	CreateSessionWithRefresh(ctx context.Context, sess domain.Session, rt domain.RefreshTokenRecord, maxSessions int, now time.Time) error
@@ -116,6 +122,7 @@ type Store interface {
 	IsSessionActive(ctx context.Context, sessionID, userID string, now time.Time) (bool, error)
 	ListActiveSessions(ctx context.Context, userID string, now time.Time) ([]domain.Session, error)
 	RevokeSession(ctx context.Context, sessionID string, now time.Time) error
+	RevokeSessionForUser(ctx context.Context, userID, sessionID string, now time.Time) error
 	RevokeAllUserSessions(ctx context.Context, userID string, now time.Time) error
 
 	// Vault
@@ -129,14 +136,20 @@ type Store interface {
 	DeleteSlot(ctx context.Context, userID, slot, ifMatch string, now time.Time) error
 	GetQuota(ctx context.Context, userID string, maxStorageBytes, maxPayloadBytes int64, maxSlots, maxSnapshots int) (domain.QuotaStatus, error)
 
-	// Hygiene / GC
+	// Hygiene / GC & SQLite Maintenance
 	PurgeExpired(ctx context.Context, now time.Time) (PurgeStats, error)
+	CheckpointWAL(ctx context.Context) (domain.DBSizeStats, error)
+	BackupToFile(ctx context.Context, destPath string) error
+
+	// Admin Session Revocation (persistent across restarts)
+	RevokeAdminSession(ctx context.Context, sid string, expiresAt time.Time) error
+	IsAdminSessionRevoked(ctx context.Context, sid string, now time.Time) (bool, error)
 
 	// Admin & Audit (Zero-Knowledge metadata & operational controls only)
 	RecordAuditLog(ctx context.Context, entry domain.AuditLogEntry) error
-	ListAuditLogs(ctx context.Context, action string, limit, offset int) ([]domain.AuditLogEntry, int64, error)
+	ListAuditLogs(ctx context.Context, action, status string, limit, offset int) ([]domain.AuditLogEntry, int64, error)
 	GetAdminOverview(ctx context.Context, now time.Time, defaultQuota int64) (domain.AdminOverviewStats, error)
-	ListAdminUsers(ctx context.Context, query string, limit, offset int, now time.Time, defaultQuota int64) ([]domain.AdminUserSummary, int64, error)
+	ListAdminUsers(ctx context.Context, query, filter string, limit, offset int, now time.Time, defaultQuota int64) ([]domain.AdminUserSummary, int64, error)
 	GetAdminUserDetail(ctx context.Context, userID string, now time.Time, defaultQuota int64) (domain.AdminUserDetail, error)
 	SetUserQuotaOverride(ctx context.Context, userID string, quotaBytes *int64, now time.Time) error
 	GetAdminStorageStats(ctx context.Context, now time.Time) (domain.AdminStorageStats, error)

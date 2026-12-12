@@ -28,9 +28,9 @@
 ## 核心特性
 
 - **真正的零知识端到端加密（E2EE）** — 同步口令与密钥永不离开浏览器扩展（`PBKDF2-SHA256` 60 万次迭代 → `AES-256-GCM` 封装主密钥 → 每次上传独立 `HKDF-SHA256` 子密钥）。服务端与管理后台均**无法**查看配置、API Key 或生词本明文。
-- **单文件部署，零外部依赖** — 基于 Go 1.23 标准库、嵌入式 SQLite（`WAL` + `secure_delete=1` + `0600` 权限）与内置 Vue 3 + Tailwind CSS 控制台，直接编译为单个约 13 MB 二进制或加固的非 root Docker 镜像。
-- **开箱即用的状态页与可选管理后台** — 公开状态页 `/` 支持一键复制接入地址；配置 `ADMIN_TOKEN` 后可启用 `/admin` 后台，支持用户配额调整、加密存储分析、一键 GC 清理、审计日志与发信测试。
-- **内置防滥用与配额保护** — 无密码邮箱 OTP 登录、高危操作二次验证、Refresh Token 轮转与重放吊销、默认 `1 MiB` 单用户配额（超额前自动裁剪历史快照）及后台定时垃圾回收。
+- **单文件静态部署，零外部依赖** — 基于纯 Go 1.23 标准库（`CGO_ENABLED=0`）、嵌入式 SQLite（`WAL` + `secure_delete=1` + `0600` 权限）与内置 Vue 3 + Tailwind CSS 控制台，直接编译为单个静态二进制或加固的非 root Docker 镜像。
+- **开箱即用的状态页与可选管理后台** — 公开状态页 `/` 支持一键复制接入地址；配置 `ADMIN_TOKEN` 后可启用 `/admin` 后台，支持用户停用/恢复、单用户配额覆盖、单设备会话吊销、管理员重置保险库、SQLite WAL 检查点与一键 `VACUUM INTO` 备份下载、手动 GC、审计日志与发信测试。
+- **内置防滥用与访问控制** — 无密码邮箱 OTP 登录、高危操作二次验证、注册准入策略（`open` / `allowlist` / `closed`）、全局用户数与总存储上限、Refresh Token 轮转与重放吊销、默认 `1 MiB` 单用户配额（超额前自动裁剪历史快照）及后台定时垃圾回收。
 
 ---
 
@@ -54,7 +54,7 @@ docker compose up -d --build
 
 ### 方式二：本地开发运行
 
-需要 Go 1.23+、Node.js 22+（构建内置前端）与 C 编译器（`gcc`/`clang`）：
+需要 Go 1.23+（纯 Go 构建，无需 C 编译器）与 Node.js 22+（构建内置前端）：
 
 ```bash
 # 1. 构建内置 Web 控制台资源
@@ -83,7 +83,7 @@ ADMIN_TOKEN=dev-admin-token-change-me make dev
 | 路径 | 访问方式 | 功能说明 |
 |---|---|---|
 | `/` | 公开状态页 | 节点健康状态、一键复制服务地址、零知识加密流程展示与配额说明 |
-| `/admin` | 可选（需配置 `ADMIN_TOKEN`） | 运行总览 KPI、用户与单用户配额覆盖、存储分布与手动 GC、审计日志、只读运行配置、邮件发信测试 |
+| `/admin` | 可选（需配置 `ADMIN_TOKEN`） | 运行总览 KPI、用户管理（筛选、停用/恢复、独立配额、单设备吊销、重置保险库）、存储维护（WAL 检查点、`VACUUM INTO` 备份、手动 GC）、审计日志、只读运行配置、邮件发信测试 |
 
 > [!NOTE]
 > **默认安全关闭**：未设置 `ADMIN_TOKEN` 时，所有 `/api/admin/*` 接口默认关闭（返回 `503`）。即使启用管理后台，也**仅展示密文元数据与配额信息**，绝不接触任何用户明文与密钥。
@@ -120,6 +120,7 @@ ADMIN_TOKEN=dev-admin-token-change-me make dev
 | `MAILER_MODE` | `resend` | 发信方式：`smtp`（自托管推荐）或 `resend` |
 | `TRUSTED_PROXIES` | `""` | 可信反代 CIDR（如 `127.0.0.1/32,::1/128`） |
 | `MAX_USER_STORAGE_BYTES` | `1048576` (1 MiB) | 默认单用户总存储配额（可在 `/admin` 按用户单独调整） |
+| `REGISTRATION_MODE` | `open` | 新用户注册策略：`open`、`allowlist` 或 `closed` |
 | `SITE_NAME` / `PUBLIC_URL` | `FluentRead Cloud` | 可选状态页站点名称与对外展示地址 |
 
 完整的 25+ 环境变量与命令行参数说明请参阅 [`docs/configuration.md`](docs/configuration.md)，或直接复制 [`.env.example`](.env.example)。

@@ -95,12 +95,80 @@ func TestSecretCLIFlagsAreRejected(t *testing.T) {
 }
 
 func TestTrustedProxiesValidation(t *testing.T) {
-	_, err := Load(nil, envMap(map[string]string{
-		"APP_ENV":         "dev",
-		"TRUSTED_PROXIES": "not-an-ip",
+	badProxies := []string{
+		"not-an-ip",
+		"0.0.0.0/0",
+		"::/0",
+		"fe80::1%eth0",
+	}
+	for _, p := range badProxies {
+		t.Run(p, func(t *testing.T) {
+			_, err := Load(nil, envMap(map[string]string{
+				"APP_ENV":         "dev",
+				"TRUSTED_PROXIES": p,
+			}))
+			if err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXIES") {
+				t.Fatalf("expected TRUSTED_PROXIES validation error for %q, got %v", p, err)
+			}
+		})
+	}
+}
+
+func TestV12ConfigOptionsAndValidation(t *testing.T) {
+	// Dev defaults
+	devCfg, err := Load(nil, envMap(nil))
+	if err != nil {
+		t.Fatalf("dev load: %v", err)
+	}
+	if devCfg.RegistrationMode != RegistrationOpen || !devCfg.PortalShowAdminLink || devCfg.GlobalOTPMaxPerHour != 60 {
+		t.Fatalf("unexpected dev v1.2 defaults: %+v", devCfg)
+	}
+
+	// Prod defaults (PORTAL_SHOW_ADMIN_LINK defaults false in prod)
+	validSecret := strings.Repeat("a", 32)
+	validPepper := strings.Repeat("b", 32)
+	prodCfg, err := Load(nil, envMap(map[string]string{
+		"APP_ENV":                "prod",
+		"JWT_SECRET":             validSecret,
+		"OTP_PEPPER":             validPepper,
+		"DB_DSN":                 "/var/lib/fr/prod.db",
+		"MAILER_MODE":            "resend",
+		"MAILER_API_KEY":         "re_test",
+		"CORS_ORIGINS":           "https://app.fluentread.example",
+		"REGISTRATION_MODE":      "allowlist",
+		"ALLOWED_EMAILS":         "Alice@Example.COM, bob@example.com ",
+		"ALLOWED_EMAIL_DOMAINS":  "@Company.ORG, team.io",
+		"MAX_USERS":              "50",
+		"MAX_TOTAL_STORAGE_BYTES": "104857600",
+		"GLOBAL_OTP_MAX_PER_HOUR": "120",
 	}))
-	if err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXIES") {
-		t.Fatalf("expected TRUSTED_PROXIES validation error, got %v", err)
+	if err != nil {
+		t.Fatalf("prod v1.2 load: %v", err)
+	}
+	if prodCfg.PortalShowAdminLink {
+		t.Fatal("expected PORTAL_SHOW_ADMIN_LINK to default false in prod")
+	}
+	if prodCfg.RegistrationMode != RegistrationAllowlist || len(prodCfg.AllowedEmails) != 2 || prodCfg.AllowedEmails[0] != "alice@example.com" {
+		t.Fatalf("unexpected allowlist config: %+v", prodCfg)
+	}
+	if len(prodCfg.AllowedEmailDomains) != 2 || prodCfg.AllowedEmailDomains[0] != "company.org" {
+		t.Fatalf("unexpected allowed domains: %+v", prodCfg.AllowedEmailDomains)
+	}
+	if prodCfg.MaxUsers != 50 || prodCfg.MaxTotalStorageBytes != 104857600 || prodCfg.GlobalOTPMaxPerHour != 120 {
+		t.Fatalf("unexpected caps: %+v", prodCfg)
+	}
+
+	// Invalid REGISTRATION_MODE rejected.
+	if _, err := Load(nil, envMap(map[string]string{"REGISTRATION_MODE": "invite"})); err == nil || !strings.Contains(err.Error(), "REGISTRATION_MODE") {
+		t.Fatalf("expected REGISTRATION_MODE error, got %v", err)
+	}
+
+	// Invalid MAILER_FROM rejected (CRLF and malformed).
+	if _, err := Load(nil, envMap(map[string]string{"MAILER_FROM": "noreply@example.com\r\nBcc: evil@example.com"})); err == nil || !strings.Contains(err.Error(), "MAILER_FROM") {
+		t.Fatalf("expected MAILER_FROM CRLF error, got %v", err)
+	}
+	if _, err := Load(nil, envMap(map[string]string{"MAILER_FROM": "not-an-email"})); err == nil || !strings.Contains(err.Error(), "MAILER_FROM") {
+		t.Fatalf("expected MAILER_FROM RFC5322 error, got %v", err)
 	}
 }
 

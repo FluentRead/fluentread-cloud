@@ -13,21 +13,26 @@ const (
 	ErrCodeInvalidEnvelope     = "INVALID_ENVELOPE"
 	ErrCodeUnauthorized         = "UNAUTHORIZED"
 	ErrCodeForbidden            = "FORBIDDEN"
+	ErrCodeAccountSuspended     = "ACCOUNT_SUSPENDED"
+	ErrCodeRegistrationClosed   = "REGISTRATION_CLOSED"
+	ErrCodeEmailNotAllowed      = "EMAIL_NOT_ALLOWED"
+	ErrCodeRegistrationLimit    = "REGISTRATION_LIMIT_REACHED"
 	ErrCodeNotFound             = "NOT_FOUND"
 	ErrCodeAdminDisabled        = "ADMIN_DISABLED"
 	ErrCodeInvalidOTP           = "INVALID_OTP"
-	ErrCodeOTPMaxAttempts      = "OTP_MAX_ATTEMPTS"
-	ErrCodeRefreshTokenReuse   = "REFRESH_TOKEN_REUSE"
-	ErrCodeVaultNotInitialized = "VAULT_NOT_INITIALIZED"
-	ErrCodeSlotNotFound        = "SLOT_NOT_FOUND"
+	ErrCodeOTPMaxAttempts       = "OTP_MAX_ATTEMPTS"
+	ErrCodeRefreshTokenReuse    = "REFRESH_TOKEN_REUSE"
+	ErrCodeVaultNotInitialized  = "VAULT_NOT_INITIALIZED"
+	ErrCodeSlotNotFound         = "SLOT_NOT_FOUND"
 	ErrCodeVaultVersionMismatch = "VAULT_VERSION_MISMATCH"
 	ErrCodePreconditionFailed   = "PRECONDITION_FAILED"
 	ErrCodeIdempotencyConflict  = "IDEMPOTENCY_CONFLICT"
 	ErrCodePayloadTooLarge      = "PAYLOAD_TOO_LARGE"
-	ErrCodeQuotaExceeded       = "QUOTA_EXCEEDED"
-	ErrCodeRateLimited         = "RATE_LIMITED"
-	ErrCodeNotReady            = "NOT_READY"
-	ErrCodeInternal            = "INTERNAL_ERROR"
+	ErrCodeQuotaExceeded        = "QUOTA_EXCEEDED"
+	ErrCodeInstanceStorageFull  = "INSTANCE_STORAGE_FULL"
+	ErrCodeRateLimited          = "RATE_LIMITED"
+	ErrCodeNotReady             = "NOT_READY"
+	ErrCodeInternal             = "INTERNAL_ERROR"
 )
 
 // APIError is a typed domain error mapped cleanly to HTTP responses.
@@ -76,6 +81,22 @@ func ErrUnauthorized(msg string) *APIError {
 
 func ErrForbidden(msg string) *APIError {
 	return NewAPIError(http.StatusForbidden, ErrCodeForbidden, msg, nil)
+}
+
+func ErrAccountSuspended() *APIError {
+	return NewAPIError(http.StatusForbidden, ErrCodeAccountSuspended, "account has been suspended by the server administrator", nil)
+}
+
+func ErrRegistrationClosed() *APIError {
+	return NewAPIError(http.StatusForbidden, ErrCodeRegistrationClosed, "new user registration is closed on this server", nil)
+}
+
+func ErrEmailNotAllowed() *APIError {
+	return NewAPIError(http.StatusForbidden, ErrCodeEmailNotAllowed, "this email address is not permitted to register on this server", nil)
+}
+
+func ErrRegistrationLimitReached() *APIError {
+	return NewAPIError(http.StatusServiceUnavailable, ErrCodeRegistrationLimit, "this server has reached its maximum user capacity", nil)
 }
 
 func ErrNotFound(msg string) *APIError {
@@ -137,6 +158,24 @@ func ErrPayloadTooLarge(maxBytes int64) *APIError {
 
 func ErrQuotaExceeded(usedBytes, maxBytes, incomingBytes int64) *APIError {
 	return NewAPIError(http.StatusInsufficientStorage, ErrCodeQuotaExceeded, "user storage quota exceeded", map[string]any{
+		"used_bytes":     usedBytes,
+		"max_bytes":      maxBytes,
+		"incoming_bytes": incomingBytes,
+	})
+}
+
+func ErrMaxSlotsReached(usedBytes, maxBytes, incomingBytes int64, maxSlots int) *APIError {
+	return NewAPIError(http.StatusInsufficientStorage, ErrCodeQuotaExceeded, "maximum number of vault slots reached", map[string]any{
+		"reason":         "max_slots_reached",
+		"used_bytes":     usedBytes,
+		"max_bytes":      maxBytes,
+		"incoming_bytes": incomingBytes,
+		"max_slots":      maxSlots,
+	})
+}
+
+func ErrInstanceStorageFull(usedBytes, maxBytes, incomingBytes int64) *APIError {
+	return NewAPIError(http.StatusInsufficientStorage, ErrCodeInstanceStorageFull, "server total storage capacity reached", map[string]any{
 		"used_bytes":     usedBytes,
 		"max_bytes":      maxBytes,
 		"incoming_bytes": incomingBytes,

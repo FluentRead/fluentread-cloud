@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Activity,
@@ -13,8 +13,9 @@ import {
 } from 'lucide-vue-next';
 import BrandMark from '@/components/BrandMark.vue';
 import TopUtilities from '@/components/TopUtilities.vue';
-import { api } from '@/lib/api';
+import { api, isSiteNameHydrated, siteName } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
+import { clearSessionCache } from '@/router';
 
 const { t } = useI18n();
 const route = useRoute();
@@ -33,14 +34,34 @@ const currentTitle = computed(() => {
   return active?.label ?? t('adminConsole');
 });
 
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && mobileNavOpen.value) {
+    mobileNavOpen.value = false;
+  }
+}
+
 async function handleSignOut() {
+  clearSessionCache();
   try {
     await api.logout();
   } catch {
-    // ignore
+    // ignore logout error and force navigation to login
   }
   await router.push('/admin/login');
 }
+
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown);
+  if (!isSiteNameHydrated()) {
+    void api.getPublicInfo().catch(() => {
+      // fallback keeps default siteName
+    });
+  }
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown);
+});
 </script>
 
 <template>
@@ -60,16 +81,16 @@ async function handleSignOut() {
     >
       <!-- Sidebar Brand -->
       <div class="flex h-16 items-center justify-between border-b px-4" style="border-color: var(--fr-line)">
-        <router-link to="/admin" class="flex items-center gap-2.5 no-underline" @click="mobileNavOpen = false">
+        <router-link to="/admin" class="flex min-w-0 items-center gap-2.5 no-underline" @click="mobileNavOpen = false">
           <BrandMark size="sm" />
           <div class="min-w-0">
-            <div class="truncate text-sm font-semibold" style="color: var(--fr-ink)">FluentRead Cloud</div>
+            <div class="truncate text-sm font-semibold" style="color: var(--fr-ink)">{{ siteName }}</div>
             <div class="truncate text-[11px]" style="color: var(--fr-muted)">{{ t('adminConsole') }}</div>
           </div>
         </router-link>
         <button
           type="button"
-          class="inline-flex h-8 w-8 items-center justify-center rounded-lg lg:hidden"
+          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg lg:hidden"
           style="color: var(--fr-muted)"
           aria-label="Close navigation"
           @click="mobileNavOpen = false"

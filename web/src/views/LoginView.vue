@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { AlertCircle, ArrowLeft, Eye, EyeOff, Lock, ShieldOff } from 'lucide-vue-next';
 import BrandMark from '@/components/BrandMark.vue';
 import TopUtilities from '@/components/TopUtilities.vue';
 import { ApiError, api } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
+import { clearSessionCache, sanitizeRedirectPath, setSessionCache } from '@/router';
 
 const { t } = useI18n();
+const route = useRoute();
 const router = useRouter();
 
 const loading = ref(true);
@@ -17,14 +19,20 @@ const showToken = ref(false);
 const submitting = ref(false);
 const errorMsg = ref('');
 
+function targetAfterLogin(): string {
+  return sanitizeRedirectPath(route.query.redirect);
+}
+
 onMounted(async () => {
   try {
     const sess = await api.getSession();
     adminEnabled.value = sess.admin_enabled;
-    if (sess.authenticated) {
-      await router.replace('/admin');
+    if (sess.admin_enabled && sess.authenticated) {
+      setSessionCache(sess);
+      await router.replace(targetAfterLogin());
       return;
     }
+    clearSessionCache();
   } catch {
     // keep form visible
   } finally {
@@ -37,11 +45,20 @@ async function handleSubmit() {
   submitting.value = true;
   errorMsg.value = '';
   try {
-    await api.login(token.value.trim());
-    await router.replace('/admin');
+    const res = await api.login(token.value.trim());
+    setSessionCache({
+      admin_enabled: true,
+      authenticated: res.authenticated,
+      expires_at: res.expires_at,
+    });
+    await router.replace(targetAfterLogin());
   } catch (err) {
     if (err instanceof ApiError) {
-      if (err.status === 401) {
+      if (err.status === 503 || err.code === 'ADMIN_DISABLED') {
+        clearSessionCache();
+        adminEnabled.value = false;
+        errorMsg.value = '';
+      } else if (err.status === 401) {
         errorMsg.value = t('loginErrInvalid');
       } else if (err.status === 429) {
         errorMsg.value = t('loginErrRateLimit');

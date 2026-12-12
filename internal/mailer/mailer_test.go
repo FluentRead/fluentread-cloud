@@ -290,3 +290,29 @@ func TestSMTPMailerSTARTTLSAndImplicitTLS(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizeMailerErrorStripsPIIAndHosts(t *testing.T) {
+	cases := []struct {
+		raw      string
+		want     string
+		mustHide string
+	}{
+		{"smtp dial 10.20.30.40:587: dial tcp 10.20.30.40:587: connection refused", "smtp connection failed", "10.20.30.40"},
+		{"smtp RCPT TO: 550 5.1.1 <secret-user@private.org>: Recipient address rejected", "smtp recipient rejected", "secret-user@private.org"},
+		{"smtp auth: 535 Authentication credentials invalid for relay.internal", "smtp authentication failed", "relay.internal"},
+		{"resend API returned HTTP 429", "resend API returned HTTP 429", ""},
+	}
+	for _, tc := range cases {
+		got := SanitizeError(ioError(tc.raw))
+		if got != tc.want {
+			t.Fatalf("SanitizeError(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if tc.mustHide != "" && strings.Contains(got, tc.mustHide) {
+			t.Fatalf("SanitizeError(%q) leaked %q in %q", tc.raw, tc.mustHide, got)
+		}
+	}
+}
+
+type ioError string
+
+func (e ioError) Error() string { return string(e) }

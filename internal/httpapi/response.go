@@ -8,8 +8,10 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"fluentread-cloud/internal/domain"
+	"fluentread-cloud/internal/mailer"
 )
 
 type errorEnvelope struct {
@@ -41,8 +43,12 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 
 	if s.logger != nil {
+		errMsg := err.Error()
+		if strings.Contains(errMsg, "send otp email:") || strings.Contains(errMsg, "smtp ") || strings.Contains(errMsg, "resend ") {
+			errMsg = mailer.SanitizeError(err)
+		}
 		attrs := []any{
-			slog.String("error", err.Error()),
+			slog.String("error", errMsg),
 		}
 		if r != nil {
 			attrs = append(attrs,

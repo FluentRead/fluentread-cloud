@@ -13,17 +13,27 @@ import (
 	"fluentread-cloud/internal/store"
 )
 
-func (s *SQLiteStore) dbFileSizeBytes() int64 {
-	if s.filePath == "" {
-		return 0
+func (s *SQLiteStore) dbSizeStats(ctx context.Context) domain.DBSizeStats {
+	var stats domain.DBSizeStats
+	if s.filePath != "" {
+		if info, err := os.Stat(s.filePath); err == nil {
+			stats.MainBytes = info.Size()
+		}
+		if info, err := os.Stat(s.filePath + "-wal"); err == nil {
+			stats.WalBytes = info.Size()
+		}
+		if info, err := os.Stat(s.filePath + "-shm"); err == nil {
+			stats.ShmBytes = info.Size()
+		}
+		stats.FileBytes = stats.MainBytes + stats.WalBytes + stats.ShmBytes
 	}
-	var total int64
-	for _, p := range []string{s.filePath, s.filePath + "-wal"} {
-		if info, err := os.Stat(p); err == nil {
-			total += info.Size()
+	var pageSize, freelistCount int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err == nil && pageSize > 0 {
+		if err := s.db.QueryRowContext(ctx, `PRAGMA freelist_count;`).Scan(&freelistCount); err == nil && freelistCount > 0 {
+			stats.FreelistBytes = pageSize * freelistCount
 		}
 	}
-	return total
+	return stats
 }
 
 func escapeLike(raw string) string {
@@ -50,7 +60,7 @@ func (s *SQLiteStore) RecordAuditLog(ctx context.Context, entry domain.AuditLogE
 	return err
 }
 
-func (s *SQLiteStore) ListAuditLogs(ctx context.Context, action string, limit, offset int) ([]domain.AuditLogEntry, int64, error) {
+func (s *SQLiteStore) ListAuditLogs(ctx context.Context, action, status string, limit, offset int) ([]domain.AuditLogEntry, int64, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
@@ -58,40 +68,38 @@ func (s *SQLiteStore) ListAuditLogs(ctx context.Context, action string, limit, o
 		offset = 0
 	}
 	action = strings.TrimSpace(action)
-
-	var total int64
-	if action != "" {
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_logs WHERE action = ?`, action).Scan(&total); err != nil {
-			return nil, 0, err
-		}
-	} else {
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_logs`).Scan(&total); err != nil {
-			return nil, 0, err
-		}
-	}
+	status = strings.TrimSpace(status)
 
 	var (
-		rows *sql.Rows
-		err  error
+		clauses []string
+		args    []any
 	)
 	if action != "" {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, created_at, actor, action, target, status, detail
-			 FROM audit_logs
-			 WHERE action = ?
-			 ORDER BY id DESC
-			 LIMIT ? OFFSET ?`,
-			action, limit, offset,
-		)
-	} else {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, created_at, actor, action, target, status, detail
-			 FROM audit_logs
-			 ORDER BY id DESC
-			 LIMIT ? OFFSET ?`,
-			limit, offset,
-		)
+		clauses = append(clauses, "action = ?")
+		args = append(args, action)
 	}
+	if status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, status)
+	}
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	var total int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_logs`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	queryArgs := append(append([]any{}, args...), limit, offset)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, created_at, actor, action, target, status, detail
+		 FROM audit_logs`+whereSQL+`
+		 ORDER BY id DESC
+		 LIMIT ? OFFSET ?`,
+		queryArgs...,
+	)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -111,13 +119,21 @@ func (s *SQLiteStore) ListAuditLogs(ctx context.Context, action string, limit, o
 func (s *SQLiteStore) GetAdminOverview(ctx context.Context, now time.Time, defaultQuota int64) (domain.AdminOverviewStats, error) {
 	nowStr := formatTime(now)
 	since24h := formatTime(now.Add(-24 * time.Hour))
+	dbSizes := s.dbSizeStats(ctx)
 
 	stats := domain.AdminOverviewStats{
-		DBFileBytes:  s.dbFileSizeBytes(),
-		TopConsumers: make([]domain.AdminTopConsumer, 0),
+		DBFileBytes:     dbSizes.FileBytes,
+		DBMainBytes:     dbSizes.MainBytes,
+		DBWalBytes:      dbSizes.WalBytes,
+		DBShmBytes:      dbSizes.ShmBytes,
+		DBFreelistBytes: dbSizes.FreelistBytes,
+		TopConsumers:    make([]domain.AdminTopConsumer, 0),
 	}
 
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&stats.TotalUsers); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE disabled_at IS NOT NULL`).Scan(&stats.SuspendedUsers); err != nil {
 		return stats, err
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vault_meta WHERE initialized = 1`).Scan(&stats.InitializedVaults); err != nil {
@@ -167,7 +183,7 @@ func (s *SQLiteStore) GetAdminOverview(ctx context.Context, now time.Time, defau
 	return stats, rows.Err()
 }
 
-func (s *SQLiteStore) ListAdminUsers(ctx context.Context, query string, limit, offset int, now time.Time, defaultQuota int64) ([]domain.AdminUserSummary, int64, error) {
+func (s *SQLiteStore) ListAdminUsers(ctx context.Context, query, filter string, limit, offset int, now time.Time, defaultQuota int64) ([]domain.AdminUserSummary, int64, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -176,53 +192,85 @@ func (s *SQLiteStore) ListAdminUsers(ctx context.Context, query string, limit, o
 	}
 	nowStr := formatTime(now)
 	q := strings.TrimSpace(query)
-
-	var total int64
-	if q != "" {
-		like := "%" + escapeLike(strings.ToLower(q)) + "%"
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM users WHERE LOWER(email) LIKE ? ESCAPE '\' OR LOWER(id) LIKE ? ESCAPE '\'`,
-			like, like,
-		).Scan(&total); err != nil {
-			return nil, 0, err
-		}
-	} else {
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&total); err != nil {
-			return nil, 0, err
-		}
-	}
-
-	baseSQL := `
-		SELECT u.id, u.email, u.created_at, u.updated_at, u.quota_bytes_override,
-		       COALESCE(vm.initialized, 0), COALESCE(vm.vault_version, 0),
-		       COALESCE(q.active_bytes, 0), COALESCE(q.snapshot_bytes, 0),
-		       COALESCE(q.slot_count, 0), COALESCE(q.snapshot_count, 0),
-		       (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.revoked_at IS NULL AND s.expires_at > ?),
-		       (SELECT MAX(b.updated_at) FROM vault_blobs b WHERE b.user_id = u.id)
-		FROM users u
-		LEFT JOIN vault_meta vm ON vm.user_id = u.id
-		LEFT JOIN usage_quotas q ON q.user_id = u.id`
+	f := strings.ToLower(strings.TrimSpace(filter))
 
 	var (
-		rows *sql.Rows
-		err  error
+		clauses []string
+		args    []any
 	)
 	if q != "" {
 		like := "%" + escapeLike(strings.ToLower(q)) + "%"
-		rows, err = s.db.QueryContext(ctx,
-			baseSQL+` WHERE LOWER(u.email) LIKE ? ESCAPE '\' OR LOWER(u.id) LIKE ? ESCAPE '\'
-			ORDER BY (COALESCE(q.active_bytes, 0) + COALESCE(q.snapshot_bytes, 0)) DESC, u.created_at DESC
-			LIMIT ? OFFSET ?`,
-			nowStr, like, like, limit, offset,
-		)
-	} else {
-		rows, err = s.db.QueryContext(ctx,
-			baseSQL+`
-			ORDER BY (COALESCE(q.active_bytes, 0) + COALESCE(q.snapshot_bytes, 0)) DESC, u.created_at DESC
-			LIMIT ? OFFSET ?`,
-			nowStr, limit, offset,
-		)
+		clauses = append(clauses, `(LOWER(u.email) LIKE ? ESCAPE '\' OR LOWER(u.id) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like)
 	}
+	switch f {
+	case "active":
+		clauses = append(clauses, `u.disabled_at IS NULL`)
+	case "suspended":
+		clauses = append(clauses, `u.disabled_at IS NOT NULL`)
+	case "near_quota":
+		clauses = append(clauses, `(COALESCE(q.active_bytes, 0) + COALESCE(q.snapshot_bytes, 0)) * 5 >= COALESCE(u.quota_bytes_override, ?) * 4`)
+		args = append(args, defaultQuota)
+	case "uninit":
+		clauses = append(clauses, `COALESCE(vm.initialized, 0) = 0`)
+	}
+
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	var total int64
+	countSQL := `
+		SELECT COUNT(*)
+		FROM users u
+		LEFT JOIN vault_meta vm ON vm.user_id = u.id
+		LEFT JOIN usage_quotas q ON q.user_id = u.id` + whereSQL
+	if err := s.db.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	// Paginate user rows first in a CTE, then aggregate active sessions and last sync ONLY for the page.
+	listSQL := `
+		WITH page_users AS (
+			SELECT u.id, u.email, u.disabled_at, u.created_at, u.updated_at, u.quota_bytes_override,
+			       COALESCE(vm.initialized, 0) AS vault_initialized,
+			       COALESCE(vm.vault_version, 0) AS vault_version,
+			       COALESCE(q.active_bytes, 0) AS active_bytes,
+			       COALESCE(q.snapshot_bytes, 0) AS snapshot_bytes,
+			       COALESCE(q.slot_count, 0) AS slot_count,
+			       COALESCE(q.snapshot_count, 0) AS snapshot_count
+			FROM users u
+			LEFT JOIN vault_meta vm ON vm.user_id = u.id
+			LEFT JOIN usage_quotas q ON q.user_id = u.id` + whereSQL + `
+			ORDER BY (COALESCE(q.active_bytes, 0) + COALESCE(q.snapshot_bytes, 0)) DESC, u.created_at DESC
+			LIMIT ? OFFSET ?
+		)
+		SELECT pu.id, pu.email, pu.disabled_at, pu.created_at, pu.updated_at, pu.quota_bytes_override,
+		       pu.vault_initialized, pu.vault_version,
+		       pu.active_bytes, pu.snapshot_bytes,
+		       pu.slot_count, pu.snapshot_count,
+		       COALESCE(sc.cnt, 0),
+		       ls.last_sync_at
+		FROM page_users pu
+		LEFT JOIN (
+			SELECT user_id, COUNT(*) AS cnt
+			FROM sessions
+			WHERE user_id IN (SELECT id FROM page_users)
+			  AND revoked_at IS NULL
+			  AND expires_at > ?
+			GROUP BY user_id
+		) sc ON sc.user_id = pu.id
+		LEFT JOIN (
+			SELECT user_id, MAX(updated_at) AS last_sync_at
+			FROM vault_blobs
+			WHERE user_id IN (SELECT id FROM page_users)
+			GROUP BY user_id
+		) ls ON ls.user_id = pu.id
+		ORDER BY (pu.active_bytes + pu.snapshot_bytes) DESC, pu.created_at DESC`
+
+	listArgs := append(append([]any{}, args...), limit, offset, nowStr)
+	rows, err := s.db.QueryContext(ctx, listSQL, listArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -232,18 +280,26 @@ func (s *SQLiteStore) ListAdminUsers(ctx context.Context, query string, limit, o
 	for rows.Next() {
 		var (
 			u           domain.AdminUserSummary
+			disabledStr sql.NullString
 			quotaOvr    sql.NullInt64
 			vaultInit   int
 			lastSyncStr sql.NullString
 		)
 		if err := rows.Scan(
-			&u.ID, &u.Email, &u.CreatedAt, &u.UpdatedAt, &quotaOvr,
+			&u.ID, &u.Email, &disabledStr, &u.CreatedAt, &u.UpdatedAt, &quotaOvr,
 			&vaultInit, &u.VaultVersion,
 			&u.ActiveBytes, &u.SnapshotBytes,
 			&u.SlotCount, &u.SnapshotCount,
 			&u.ActiveSessions, &lastSyncStr,
 		); err != nil {
 			return nil, 0, err
+		}
+		if disabledStr.Valid && disabledStr.String != "" {
+			u.Status = "suspended"
+			v := disabledStr.String
+			u.DisabledAt = &v
+		} else {
+			u.Status = "active"
 		}
 		u.VaultInitialized = vaultInit == 1
 		u.TotalBytes = u.ActiveBytes + u.SnapshotBytes
@@ -266,13 +322,14 @@ func (s *SQLiteStore) GetAdminUserDetail(ctx context.Context, userID string, now
 	nowStr := formatTime(now)
 	var (
 		detail      domain.AdminUserDetail
+		disabledStr sql.NullString
 		quotaOvr    sql.NullInt64
 		vaultInit   int
 		lastSyncStr sql.NullString
 	)
 
 	err := s.db.QueryRowContext(ctx,
-		`SELECT u.id, u.email, u.created_at, u.updated_at, u.quota_bytes_override,
+		`SELECT u.id, u.email, u.disabled_at, u.created_at, u.updated_at, u.quota_bytes_override,
 		        COALESCE(vm.initialized, 0), COALESCE(vm.vault_version, 0),
 		        COALESCE(vm.vault_id, ''), COALESCE(vm.key_wrap_version, 0),
 		        COALESCE(vm.kdf_alg, ''), COALESCE(vm.kdf_iterations, 0),
@@ -286,7 +343,7 @@ func (s *SQLiteStore) GetAdminUserDetail(ctx context.Context, userID string, now
 		 WHERE u.id = ?`,
 		nowStr, userID,
 	).Scan(
-		&detail.User.ID, &detail.User.Email, &detail.User.CreatedAt, &detail.User.UpdatedAt, &quotaOvr,
+		&detail.User.ID, &detail.User.Email, &disabledStr, &detail.User.CreatedAt, &detail.User.UpdatedAt, &quotaOvr,
 		&vaultInit, &detail.User.VaultVersion,
 		&detail.VaultID, &detail.KeyWrapVersion,
 		&detail.KDFAlg, &detail.KDFIterations,
@@ -299,6 +356,14 @@ func (s *SQLiteStore) GetAdminUserDetail(ctx context.Context, userID string, now
 			return domain.AdminUserDetail{}, store.ErrNotFound
 		}
 		return domain.AdminUserDetail{}, err
+	}
+
+	if disabledStr.Valid && disabledStr.String != "" {
+		detail.User.Status = "suspended"
+		v := disabledStr.String
+		detail.User.DisabledAt = &v
+	} else {
+		detail.User.Status = "active"
 	}
 
 	detail.User.VaultInitialized = vaultInit == 1
@@ -403,50 +468,110 @@ func (s *SQLiteStore) GetAdminStorageStats(ctx context.Context, now time.Time) (
 	cutoff7d := formatTime(now.Add(-7 * 24 * time.Hour))
 	cutoff30d := formatTime(now.Add(-30 * 24 * time.Hour))
 
+	dbSizes := s.dbSizeStats(ctx)
+	allowed := domain.AllowedSlots()
+	slotMap := make(map[string]*domain.AdminSlotStorageBreakdown, len(allowed))
 	out := domain.AdminStorageStats{
-		DBFileBytes: s.dbFileSizeBytes(),
-		BySlot:      make([]domain.AdminSlotStorageBreakdown, 0, len(domain.AllowedSlots())),
+		DBFileBytes:     dbSizes.FileBytes,
+		DBMainBytes:     dbSizes.MainBytes,
+		DBWalBytes:      dbSizes.WalBytes,
+		DBShmBytes:      dbSizes.ShmBytes,
+		DBFreelistBytes: dbSizes.FreelistBytes,
+		BySlot:          make([]domain.AdminSlotStorageBreakdown, len(allowed)),
+	}
+	for i, slot := range allowed {
+		out.BySlot[i] = domain.AdminSlotStorageBreakdown{Slot: slot}
+		slotMap[slot] = &out.BySlot[i]
 	}
 
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_size), 0), COUNT(*) FROM vault_blobs`).Scan(&out.TotalActiveBytes, &out.TotalSlots); err != nil {
+	// Single covering-index GROUP BY scan for vault_blobs.
+	blobRows, err := s.db.QueryContext(ctx, `SELECT slot, COUNT(*), COALESCE(SUM(byte_size), 0) FROM vault_blobs GROUP BY slot`)
+	if err != nil {
+		return out, fmt.Errorf("aggregate vault_blobs by slot: %w", err)
+	}
+	for blobRows.Next() {
+		var (
+			slot  string
+			cnt   int64
+			bytes int64
+		)
+		if err := blobRows.Scan(&slot, &cnt, &bytes); err != nil {
+			_ = blobRows.Close()
+			return out, err
+		}
+		out.TotalSlots += cnt
+		out.TotalActiveBytes += bytes
+		if item, ok := slotMap[slot]; ok {
+			item.ActiveCount = cnt
+			item.ActiveBytes = bytes
+		}
+	}
+	if err := blobRows.Err(); err != nil {
+		_ = blobRows.Close()
 		return out, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_size), 0), COUNT(*) FROM vault_snapshots`).Scan(&out.TotalSnapBytes, &out.TotalSnapshots); err != nil {
+	_ = blobRows.Close()
+
+	// Single covering-index GROUP BY scan for vault_snapshots.
+	snapRows, err := s.db.QueryContext(ctx, `SELECT slot, COUNT(*), COALESCE(SUM(byte_size), 0) FROM vault_snapshots GROUP BY slot`)
+	if err != nil {
+		return out, fmt.Errorf("aggregate vault_snapshots by slot: %w", err)
+	}
+	for snapRows.Next() {
+		var (
+			slot  string
+			cnt   int64
+			bytes int64
+		)
+		if err := snapRows.Scan(&slot, &cnt, &bytes); err != nil {
+			_ = snapRows.Close()
+			return out, err
+		}
+		out.TotalSnapshots += cnt
+		out.TotalSnapBytes += bytes
+		if item, ok := slotMap[slot]; ok {
+			item.SnapshotCount = cnt
+			item.SnapshotBytes = bytes
+		}
+	}
+	if err := snapRows.Err(); err != nil {
+		_ = snapRows.Close()
 		return out, err
 	}
+	_ = snapRows.Close()
+
 	out.TotalStorageBytes = out.TotalActiveBytes + out.TotalSnapBytes
 
-	for _, slot := range domain.AllowedSlots() {
-		item := domain.AdminSlotStorageBreakdown{Slot: slot}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM vault_blobs WHERE slot = ?`, slot).Scan(&item.ActiveCount, &item.ActiveBytes); err != nil {
-			return out, err
-		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM vault_snapshots WHERE slot = ?`, slot).Scan(&item.SnapshotCount, &item.SnapshotBytes); err != nil {
-			return out, err
-		}
-		out.BySlot = append(out.BySlot, item)
-	}
-
-	_ = s.db.QueryRowContext(ctx,
+	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM otp_challenges WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)`,
 		cutoff24h, cutoff24h,
-	).Scan(&out.Reclaimable.ExpiredOTPs)
-	_ = s.db.QueryRowContext(ctx,
+	).Scan(&out.Reclaimable.ExpiredOTPs); err != nil {
+		return out, fmt.Errorf("count reclaimable otps: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)`,
 		cutoff7d, cutoff7d,
-	).Scan(&out.Reclaimable.ExpiredSessions)
-	_ = s.db.QueryRowContext(ctx,
+	).Scan(&out.Reclaimable.ExpiredSessions); err != nil {
+		return out, fmt.Errorf("count reclaimable sessions: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM refresh_tokens WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)`,
 		cutoff7d, cutoff7d,
-	).Scan(&out.Reclaimable.ExpiredRefreshTokens)
-	_ = s.db.QueryRowContext(ctx,
+	).Scan(&out.Reclaimable.ExpiredRefreshTokens); err != nil {
+		return out, fmt.Errorf("count reclaimable refresh tokens: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM idempotency_keys WHERE (expires_at != '' AND expires_at <= ?) OR (expires_at = '' AND created_at <= ?)`,
 		nowStr, cutoff24h,
-	).Scan(&out.Reclaimable.ExpiredIdempotencyKeys)
-	_ = s.db.QueryRowContext(ctx,
+	).Scan(&out.Reclaimable.ExpiredIdempotencyKeys); err != nil {
+		return out, fmt.Errorf("count reclaimable idempotency keys: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM audit_logs WHERE created_at <= ?`,
 		cutoff30d,
-	).Scan(&out.Reclaimable.OldAuditLogs)
+	).Scan(&out.Reclaimable.OldAuditLogs); err != nil {
+		return out, fmt.Errorf("count reclaimable audit logs: %w", err)
+	}
 
 	return out, nil
 }

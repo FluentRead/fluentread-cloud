@@ -4,11 +4,31 @@ export type ThemeMode = 'light' | 'dark';
 
 const STORAGE_KEY = 'fr-cloud-theme';
 
+function readStoredTheme(): string | null {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredTheme(mode: ThemeMode) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage quota or privacy-mode restrictions.
+  }
+}
+
 function detectInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'light';
-  const saved = window.localStorage.getItem(STORAGE_KEY);
+  const saved = readStoredTheme();
   if (saved === 'light' || saved === 'dark') return saved;
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  try {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
 }
 
 export const theme = ref<ThemeMode>(detectInitialTheme());
@@ -26,7 +46,7 @@ export function applyTheme(mode: ThemeMode) {
     });
   }
   if (typeof window !== 'undefined') {
-    window.localStorage.setItem(STORAGE_KEY, mode);
+    writeStoredTheme(mode);
   }
 }
 

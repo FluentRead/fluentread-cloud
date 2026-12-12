@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -78,16 +79,26 @@ func run(args []string) error {
 	vaultSvc := service.NewVaultService(cfg, st, authSvc)
 	apiServer := httpapi.NewServer(cfg, st, authSvc, vaultSvc, logger)
 
+	var janitorWG sync.WaitGroup
+	janitorCtx, cancelJanitor := context.WithCancel(ctx)
+	defer func() {
+		cancelJanitor()
+		janitorWG.Wait()
+	}()
 	if cfg.Env != config.EnvTest && cfg.JanitorInterval > 0 {
-		go runJanitor(ctx, st, cfg.JanitorInterval, logger)
+		janitorWG.Add(1)
+		go func() {
+			defer janitorWG.Done()
+			runJanitor(janitorCtx, st, cfg.JanitorInterval, logger)
+		}()
 	}
 
 	httpServer := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10, // 16 KiB
 	}
@@ -143,13 +154,15 @@ func runJanitor(ctx context.Context, st store.Store, interval time.Duration, log
 			}
 			return
 		}
-		if logger != nil && (stats.OTPChallengesDeleted > 0 || stats.SessionsDeleted > 0 || stats.RefreshTokensDeleted > 0 || stats.IdempotencyKeysDeleted > 0 || stats.GraceTokensScrubbed > 0) {
+		if logger != nil && (stats.OTPChallengesDeleted > 0 || stats.SessionsDeleted > 0 || stats.RefreshTokensDeleted > 0 || stats.IdempotencyKeysDeleted > 0 || stats.GraceTokensScrubbed > 0 || stats.AuditLogsDeleted > 0 || stats.AdminRevokedDeleted > 0) {
 			logger.Info("gc_janitor_purged",
 				slog.Int64("otp_challenges", stats.OTPChallengesDeleted),
 				slog.Int64("sessions", stats.SessionsDeleted),
 				slog.Int64("refresh_tokens", stats.RefreshTokensDeleted),
 				slog.Int64("idempotency_keys", stats.IdempotencyKeysDeleted),
 				slog.Int64("grace_scrubbed", stats.GraceTokensScrubbed),
+				slog.Int64("audit_logs", stats.AuditLogsDeleted),
+				slog.Int64("admin_revoked", stats.AdminRevokedDeleted),
 			)
 		}
 	}

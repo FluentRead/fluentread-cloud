@@ -28,9 +28,9 @@ English | [简体中文](README_ZH.md)
 ## Why FluentRead Cloud?
 
 - **True Zero-Knowledge E2EE** — Passphrases and keys never leave the FluentRead browser extension (`PBKDF2-SHA256` 600k → `AES-256-GCM` wrapped VMK → per-upload `HKDF-SHA256` subkeys). Neither the server nor the Admin Console can read your settings, API keys, or wordbooks.
-- **Single Binary, Zero External Dependencies** — Built with Go 1.23 `net/http`, embedded SQLite (`WAL`, `secure_delete=1`, `0600` perms), and an embedded Vue 3 + Tailwind CSS Web Console compiled straight into one ~13 MB binary or hardened non-root Docker container.
-- **Built-in Status Portal & Optional Admin Console** — Share `/` so users can copy your endpoint in one click; optionally set `ADMIN_TOKEN` to unlock `/admin` for per-user quotas, storage telemetry, manual GC, audit logs, and live mailer testing.
-- **Production Abuse Protection Built In** — Passwordless email OTP, step-up OTP for destructive actions, rotating refresh tokens with reuse detection, `1 MiB` default per-user quota with smart snapshot auto-pruning, and automatic background garbage collection.
+- **Single Binary, Zero External Dependencies** — Built with pure Go 1.23 `net/http` (`CGO_ENABLED=0`), embedded SQLite (`WAL`, `secure_delete=1`, `0600` perms), and an embedded Vue 3 + Tailwind CSS Web Console compiled straight into one static binary or hardened non-root Docker container.
+- **Built-in Status Portal & Optional Admin Console** — Share `/` so users can copy your endpoint in one click; optionally set `ADMIN_TOKEN` to unlock `/admin` for user lifecycle controls (suspend/unsuspend, per-user quotas, single-session revoke, admin vault reset), SQLite WAL checkpoint & one-click `VACUUM INTO` backups, manual GC, audit logs, and live mailer testing.
+- **Production Abuse & Access Control Built In** — Passwordless email OTP, step-up OTP for destructive actions, registration policies (`open` / `allowlist` / `closed`), global user & storage caps, rotating refresh tokens with reuse detection, `1 MiB` default per-user quota with smart snapshot auto-pruning, and automatic background garbage collection.
 
 ---
 
@@ -54,7 +54,7 @@ The server listens on `127.0.0.1:8080`. Put Caddy or Nginx in front for HTTPS �
 
 ### Option 2: Local Development
 
-Requires Go 1.23+, Node.js 22+ (for the embedded Web Console), and a C compiler (`gcc`/`clang`):
+Requires Go 1.23+ (pure Go, no C compiler required) and Node.js 22+ (for the embedded Web Console):
 
 ```bash
 # 1. Build embedded Web Console assets
@@ -83,7 +83,7 @@ Both pages are embedded inside the Go binary with zero external CDN requests, Li
 | Route | Access | What It Does |
 |---|---|---|
 | `/` | Public | Instance status, copyable server endpoint, 3-step ZK visual guide, and quota limits |
-| `/admin` | Opt-in (`ADMIN_TOKEN`) | Overview KPIs, Users & per-user quota overrides, Storage & one-click GC, Audit Log, Read-only Config, and Test Mailer |
+| `/admin` | Opt-in (`ADMIN_TOKEN`) | Overview KPIs, Users (filter, suspend/unsuspend, per-user quota, per-session revoke, vault reset), Storage (WAL checkpoint, `VACUUM INTO` backup, manual GC), Audit Log, Read-only Config, and Test Mailer |
 
 > [!NOTE]
 > **Safe by default:** When `ADMIN_TOKEN` is unset, all `/api/admin/*` endpoints remain disabled (`503`). Even when enabled, the Admin Console exposes **ciphertext metadata only** — never plaintext user data or keys.
@@ -120,6 +120,7 @@ Only the core variables you need to get started. Secrets are **environment-varia
 | `MAILER_MODE` | `resend` | `smtp` (recommended for self-hosting) or `resend` |
 | `TRUSTED_PROXIES` | `""` | Reverse-proxy CIDRs (e.g. `127.0.0.1/32,::1/128`) |
 | `MAX_USER_STORAGE_BYTES` | `1048576` (1 MiB) | Default storage quota per user (overridable in `/admin`) |
+| `REGISTRATION_MODE` | `open` | New-user registration policy: `open`, `allowlist`, or `closed` |
 | `SITE_NAME` / `PUBLIC_URL` | `FluentRead Cloud` | Optional branding & copyable URL on `/` |
 
 See the complete 25+ variable & CLI flag reference in [`docs/configuration.md`](docs/configuration.md) or copy [`.env.example`](.env.example).

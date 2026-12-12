@@ -45,6 +45,11 @@ func (s *Server) handlePutVaultMeta(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if res.StatusCode == http.StatusCreated {
+		s.recordAudit(r, "user", "vault_init", principal.UserID, "ok", "vault initialized")
+	} else {
+		s.recordAudit(r, "user", "key_rewrap", principal.UserID, "ok", "passphrase key wrap rotated")
+	}
 	w.Header().Set("ETag", res.ETag)
 	writeJSON(w, res.StatusCode, res.Meta)
 }

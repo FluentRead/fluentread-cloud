@@ -266,22 +266,24 @@ func TestRefreshRotationGraceWindowSingleUseChainingBlockedAndMaxLifetime(t *tes
 		t.Fatal("refresh token did not rotate")
 	}
 
-	// Replay T1 ONCE within 15s grace window -> succeeds and returns SAME T2!
-	*now = now.Add(5 * time.Second)
-	refGrace, err := svc.Refresh(ctx, login.RefreshToken)
-	if err != nil {
-		t.Fatalf("first grace window refresh failed: %v", err)
-	}
-	if refGrace.RefreshToken != ref1.RefreshToken {
-		t.Fatalf("expected grace window to return identical rotated token T2")
+	// Replay T1 up to 3 times within 15s grace window (supports 2-3 concurrent tabs) -> all return SAME T2!
+	for attempt := 1; attempt <= 3; attempt++ {
+		*now = now.Add(2 * time.Second)
+		refGrace, err := svc.Refresh(ctx, login.RefreshToken)
+		if err != nil {
+			t.Fatalf("grace window refresh #%d failed: %v", attempt, err)
+		}
+		if refGrace.RefreshToken != ref1.RefreshToken {
+			t.Fatalf("grace refresh #%d expected identical rotated token T2", attempt)
+		}
 	}
 
-	// Replay T1 a SECOND time (still inside 15s!) -> grace was consumed/scrubbed -> MUST revoke family!
-	*now = now.Add(2 * time.Second)
+	// Replay T1 a 4th time (still inside 15s!) -> grace was exhausted/scrubbed -> MUST revoke family!
+	*now = now.Add(1 * time.Second)
 	_, err = svc.Refresh(ctx, login.RefreshToken)
 	var apiErr *domain.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeRefreshTokenReuse {
-		t.Fatalf("expected REFRESH_TOKEN_REUSE on 2nd grace replay, got %v", err)
+		t.Fatalf("expected REFRESH_TOKEN_REUSE on 4th grace replay, got %v", err)
 	}
 
 	// Legitimate T2 and access token from that family must now be rejected!
@@ -335,12 +337,18 @@ func TestRefreshRotationGraceWindowSingleUseChainingBlockedAndMaxLifetime(t *tes
 	}
 
 	curTok := loginLife.RefreshToken
-	// Rotate every 20 days: day 20, 40, 60, 80 -> all succeed.
+	// Rotate every 20 days: day 20, 40, 60, 80 -> all succeed, and day 80 clamps RefreshExpiresIn to 10 days!
 	for i := 1; i <= 4; i++ {
 		*now = now.Add(20 * 24 * time.Hour)
 		ref, err := svc.Refresh(ctx, curTok)
 		if err != nil {
 			t.Fatalf("refresh at day %d failed: %v", i*20, err)
+		}
+		if i == 4 {
+			wantMaxSec := int((10 * 24 * time.Hour).Seconds())
+			if ref.RefreshExpiresIn != wantMaxSec {
+				t.Fatalf("expected clamped RefreshExpiresIn=%d at day 80, got %d", wantMaxSec, ref.RefreshExpiresIn)
+			}
 		}
 		curTok = ref.RefreshToken
 	}
@@ -454,5 +462,136 @@ func TestSessionEvictionAtMaxSessions(t *testing.T) {
 		if _, err := svc.VerifyAccessToken(ctx, accessTokens[i]); err != nil {
 			t.Fatalf("expected session %d to remain active, got %v", i, err)
 		}
+	}
+}
+
+func TestRegistrationModesMaxUsersSuspensionAndStepUpCooldown(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Allowlist mode + MaxUsers + existing user allowed in closed mode.
+	svc, st, stub, now := newTestAuthEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.RegistrationMode = config.RegistrationAllowlist
+		cfg.AllowedEmails = []string{"vip@example.com"}
+		cfg.AllowedEmailDomains = []string{"corp.test"}
+		cfg.MaxUsers = 2
+		cfg.OTPEmailCooldown = 60 * time.Second
+	})
+
+	// Disallowed email blocked BEFORE sending OTP.
+	_, err := svc.RequestOTP(ctx, "stranger@other.com")
+	var apiErr *domain.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeEmailNotAllowed {
+		t.Fatalf("expected EMAIL_NOT_ALLOWED, got %v", err)
+	}
+	if len(stub.Messages()) != 0 {
+		t.Fatal("disallowed email must not trigger mailer")
+	}
+
+	// Exact email match allowed + immediately request step-up OTP without hitting 60s login cooldown!
+	if _, err := svc.RequestOTP(ctx, "vip@example.com"); err != nil {
+		t.Fatalf("vip request otp: %v", err)
+	}
+	sent, _ := stub.LastFor("vip@example.com")
+	// Use UTF-8 Chinese device name > 128 bytes to verify rune-safe truncation!
+	chineseDevice := strings.Repeat("中文设备名称", 30) // 180 runes
+	vipLogin, err := svc.VerifyOTP(ctx, "vip@example.com", sent.Code, chineseDevice, "chrome")
+	if err != nil {
+		t.Fatalf("vip verify otp: %v", err)
+	}
+	sessions, err := svc.ListSessions(ctx, vipLogin.User.ID, vipLogin.SessionID)
+	if err != nil || len(sessions.Sessions) != 1 || len([]rune(sessions.Sessions[0].DeviceName)) != 128 {
+		t.Fatalf("expected rune-truncated 128-rune UTF-8 device name, got %+v err=%v", sessions, err)
+	}
+	// Immediate step-up OTP request right after login must succeed (purpose-keyed cooldown)!
+	if _, err := svc.RequestStepUpOTP(ctx, vipLogin.User.ID, domain.OTPPurposeVaultReset); err != nil {
+		t.Fatalf("expected immediate step-up OTP after login to bypass login cooldown, got %v", err)
+	}
+
+	// Domain match allowed (user #2 reaches MaxUsers=2).
+	if _, err := svc.RequestOTP(ctx, "dev@corp.test"); err != nil {
+		t.Fatalf("domain allowlist request otp: %v", err)
+	}
+	sent2, _ := stub.LastFor("dev@corp.test")
+	if _, err := svc.VerifyOTP(ctx, "dev@corp.test", sent2.Code, "Laptop", "chrome"); err != nil {
+		t.Fatalf("domain allowlist verify: %v", err)
+	}
+
+	// 3rd new user hits MaxUsers=2 -> 503 REGISTRATION_LIMIT_REACHED.
+	_, err = svc.RequestOTP(ctx, "third@corp.test")
+	if !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeRegistrationLimit {
+		t.Fatalf("expected REGISTRATION_LIMIT_REACHED, got %v", err)
+	}
+
+	// Suspend VIP user -> immediate 403 ACCOUNT_SUSPENDED on access token, refresh, OTP request, and step-up!
+	if _, err := st.SetUserSuspended(ctx, vipLogin.User.ID, true, *now); err != nil {
+		t.Fatalf("suspend user: %v", err)
+	}
+	if _, err := svc.VerifyAccessToken(ctx, vipLogin.AccessToken); !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeAccountSuspended {
+		t.Fatalf("expected ACCOUNT_SUSPENDED on VerifyAccessToken, got %v", err)
+	}
+	if _, err := svc.Refresh(ctx, vipLogin.RefreshToken); !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeAccountSuspended {
+		t.Fatalf("expected ACCOUNT_SUSPENDED on Refresh, got %v", err)
+	}
+	if _, err := svc.RequestOTP(ctx, "vip@example.com"); !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeAccountSuspended {
+		t.Fatalf("expected ACCOUNT_SUSPENDED on RequestOTP, got %v", err)
+	}
+	if _, err := svc.RequestStepUpOTP(ctx, vipLogin.User.ID, domain.OTPPurposeAccountDelete); !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeAccountSuspended {
+		t.Fatalf("expected ACCOUNT_SUSPENDED on RequestStepUpOTP, got %v", err)
+	}
+
+	// Re-enable VIP user -> can log in again even when MaxUsers is full!
+	*now = now.Add(2 * time.Minute)
+	if _, err := st.SetUserSuspended(ctx, vipLogin.User.ID, false, *now); err != nil {
+		t.Fatalf("unsuspend user: %v", err)
+	}
+	if _, err := svc.RequestOTP(ctx, "vip@example.com"); err != nil {
+		t.Fatalf("existing unsuspended user should be able to request OTP: %v", err)
+	}
+
+	// 2. Closed registration mode blocks new users but allows existing active users.
+	svcClosed, _, stubClosed, _ := newTestAuthEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.RegistrationMode = config.RegistrationClosed
+	})
+	_, err = svcClosed.RequestOTP(ctx, "newbie@example.com")
+	if !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeRegistrationClosed {
+		t.Fatalf("expected REGISTRATION_CLOSED for new user, got %v", err)
+	}
+	_ = stubClosed
+}
+
+func TestGlobalOTPMaxPerHourAndVaultResetOTPPrecheck(t *testing.T) {
+	ctx := context.Background()
+	svc, st, stub, _ := newTestAuthEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.GlobalOTPMaxPerHour = 2
+	})
+	vaultSvc := service.NewVaultService(config.DefaultForEnv(config.EnvTest), st, svc)
+
+	// 2 OTP sends succeed, 3rd hits global hourly cap (429).
+	if _, err := svc.RequestOTP(ctx, "g1@example.com"); err != nil {
+		t.Fatalf("g1 otp: %v", err)
+	}
+	sent1, _ := stub.LastFor("g1@example.com")
+	login1, err := svc.VerifyOTP(ctx, "g1@example.com", sent1.Code, "Chrome", "macOS")
+	if err != nil {
+		t.Fatalf("g1 verify: %v", err)
+	}
+	if _, err := svc.RequestStepUpOTP(ctx, login1.User.ID, domain.OTPPurposeVaultReset); err != nil {
+		t.Fatalf("step-up otp: %v", err)
+	}
+	_, err = svc.RequestOTP(ctx, "g2@example.com")
+	var apiErr *domain.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeRateLimited {
+		t.Fatalf("expected 429 RATE_LIMITED on global hourly OTP cap, got %v", err)
+	}
+
+	// VaultService.ResetVault on uninitialized vault MUST fail with VAULT_NOT_INITIALIZED BEFORE consuming the step-up OTP!
+	stepUpSent, _ := stub.LastForPurpose("g1@example.com", domain.OTPPurposeVaultReset)
+	_, err = vaultSvc.ResetVault(ctx, login1.User.ID, login1.SessionID, "RESET_VAULT", stepUpSent.Code, 1)
+	if !errors.As(err, &apiErr) || apiErr.Code != domain.ErrCodeVaultNotInitialized {
+		t.Fatalf("expected VAULT_NOT_INITIALIZED, got %v", err)
+	}
+	// Step-up OTP must still be unconsumed and valid!
+	if _, err := svc.VerifyStepUpOTP(ctx, login1.User.ID, domain.OTPPurposeVaultReset, stepUpSent.Code); err != nil {
+		t.Fatalf("expected step-up OTP to remain unconsumed after failed ResetVault precheck, got %v", err)
 	}
 }

@@ -288,7 +288,10 @@ func (m *ResendMailer) sendEmail(ctx context.Context, email, subject, text strin
 	if err != nil {
 		return fmt.Errorf("send resend request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("resend API returned HTTP %d", resp.StatusCode)
@@ -420,9 +423,9 @@ func (m *SMTPMailer) sendMail(ctx context.Context, toEmail, subject, body string
 	if err := wc.Close(); err != nil {
 		return fmt.Errorf("smtp close data: %w", err)
 	}
-	if err := client.Quit(); err != nil {
-		return fmt.Errorf("smtp quit: %w", err)
-	}
+	// Mail has already been accepted by the MTA after wc.Close() succeeded;
+	// treat QUIT errors (e.g. abrupt peer close) as non-fatal.
+	_ = client.Quit()
 	return nil
 }
 
@@ -445,6 +448,51 @@ func (m *SMTPMailer) tlsConfig() *tls.Config {
 
 func hasCRLF(s string) bool {
 	return strings.ContainsAny(s, "\r\n")
+}
+
+// SanitizeError classifies mailer errors into safe operator-visible summaries without
+// ever echoing raw recipient email addresses, credentials, or internal SMTP host banners.
+func SanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "mailer request timed out"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "mailer connection timed out"
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.HasPrefix(msg, "resend API returned HTTP "):
+		return msg
+	case strings.Contains(lower, "resend mailer requires api key"):
+		return "resend mailer API key missing"
+	case strings.Contains(lower, "send resend request"):
+		return "resend HTTP request failed"
+	case strings.Contains(lower, "smtp mailer not configured"):
+		return "smtp mailer not configured"
+	case strings.Contains(lower, "smtp dial"):
+		return "smtp connection failed"
+	case strings.Contains(lower, "smtp implicit tls"), strings.Contains(lower, "smtp starttls"):
+		return "smtp TLS handshake failed"
+	case strings.Contains(lower, "does not support starttls"):
+		return "smtp server does not support STARTTLS"
+	case strings.Contains(lower, "smtp auth"):
+		return "smtp authentication failed"
+	case strings.Contains(lower, "smtp mail from"):
+		return "smtp sender rejected"
+	case strings.Contains(lower, "smtp rcpt to"):
+		return "smtp recipient rejected"
+	case strings.Contains(lower, "smtp data"), strings.Contains(lower, "smtp write body"), strings.Contains(lower, "smtp close data"):
+		return "smtp data transfer failed"
+	case strings.Contains(lower, "invalid smtp from"), strings.Contains(lower, "invalid recipient"), strings.Contains(lower, "forbidden newline"):
+		return "invalid email header"
+	default:
+		return "email delivery failed"
+	}
 }
 
 func buildRFC5322Message(from, to, subject, body string, now time.Time) string {

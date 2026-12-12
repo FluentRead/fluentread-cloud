@@ -10,7 +10,7 @@ All `/v1/*` and `/api/admin/*` responses include `Cache-Control: no-store`, `Pra
 |---|---|---|---|
 | `GET` | `/healthz` | None | Liveness probe (`200 {"status":"ok","env":"..."}`) |
 | `GET` | `/readyz` | None | SQLite readiness probe (IP rate-limited) |
-| `GET` | `/api/public/info` | None | Non-sensitive instance status, version, limits, and `admin_enabled` flag |
+| `GET` | `/api/public/info` | None | Non-sensitive instance status, version, limits, `admin_enabled`, `show_admin_link`, and `registration_mode` |
 
 ---
 
@@ -20,9 +20,10 @@ All `/v1/*` and `/api/admin/*` responses include `Cache-Control: no-store`, `Pra
 |---|---|---|---|
 | `POST` | `/v1/auth/otp/request` | None | Request a 6-digit login OTP (`202 {"expires_in_sec": 600}`) |
 | `POST` | `/v1/auth/otp/verify` | None | Atomically verify OTP and mint access JWT (15m) + rotating refresh token (30d) |
-| `POST` | `/v1/auth/refresh` | Refresh Token | Rotate refresh token (15s single-use grace retry; reuse revokes session family) |
+| `POST` | `/v1/auth/refresh` | Refresh Token | Rotate refresh token (15s grace window for up to 3 concurrent tabs; reuse revokes session family) |
 | `POST` | `/v1/auth/step-up/request` | Bearer | Request purpose-bound step-up OTP (`"vault_reset"` or `"account_delete"`) |
 | `GET` | `/v1/auth/sessions` | Bearer | List active device sessions for the current user |
+| `DELETE` | `/v1/auth/sessions/{id}` | Bearer | Revoke a single owned device session (`204`, `404` if not owned) |
 | `POST` | `/v1/auth/logout` | Bearer | Revoke current session (`204`) |
 | `POST` | `/v1/auth/logout-all` | Bearer | Revoke all active sessions for the current user (`204`) |
 | `DELETE` | `/v1/account` | Bearer + Step-Up OTP | Permanently erase account, vault, sessions, and OTP history (`204`) |
@@ -54,14 +55,19 @@ Allowed `{slot}` names: `settings`, `vocabulary`, `corrections`, `materials`.
 | `GET` | `/api/admin/session` | Optional Cookie | Returns `{ admin_enabled, authenticated, expires_at }` |
 | `POST` | `/api/admin/login` | Token + CSRF | Verifies `ADMIN_TOKEN` (constant-time, rate-limited) and sets session cookie |
 | `POST` | `/api/admin/logout` | Cookie + CSRF | Revokes current admin session and clears cookie (`204`) |
-| `GET` | `/api/admin/overview` | Admin Cookie | KPI metrics, top storage consumers, runtime & security posture |
-| `GET` | `/api/admin/users` | Admin Cookie | Searchable, paginated user metadata (`?q=&page=&limit=`) |
+| `GET` | `/api/admin/overview` | Admin Cookie | KPI metrics (`suspended_users`, SQLite main/WAL/freelist bytes, global caps), top consumers, runtime & security posture |
+| `GET` | `/api/admin/users` | Admin Cookie | Searchable, filterable, paginated user metadata (`?q=&filter=active\|suspended\|near_quota\|uninit&page=&limit=`) |
 | `GET` | `/api/admin/users/{id}` | Admin Cookie | Single user vault/KDF/slot/snapshot/session metadata (zero plaintext) |
-| `PATCH` | `/api/admin/users/{id}/quota` | Admin Cookie + CSRF | Set per-user `quota_bytes` override (`64 KiB..1 GiB`) or `null` for default |
+| `PATCH` | `/api/admin/users/{id}/quota` | Admin Cookie + CSRF | Set per-user `quota_bytes` override (`64 KiB..1 GiB`) or explicit `null` for default |
+| `PATCH` | `/api/admin/users/{id}/status` | Admin Cookie + CSRF | Suspend or re-enable a user (`{"status": "active" \| "suspended"}`; suspending revokes all sessions) |
 | `POST` | `/api/admin/users/{id}/revoke-sessions` | Admin Cookie + CSRF | Immediately revoke all active sessions for the user |
+| `DELETE` | `/api/admin/users/{id}/sessions/{sessionId}` | Admin Cookie + CSRF | Revoke a single device session for the user (`204`) |
+| `POST` | `/api/admin/users/{id}/reset-vault` | Admin Cookie + CSRF | Wipe user's encrypted vault and revoke all sessions (`{"confirm_email": "<email>"}`) while preserving account & quota |
 | `DELETE` | `/api/admin/users/{id}` | Admin Cookie + CSRF | Permanently delete user and purge all ciphertext & metadata (`204`) |
-| `GET` | `/api/admin/storage` | Admin Cookie | Per-slot ciphertext distribution, SQLite file size, reclaimable GC counts |
+| `GET` | `/api/admin/storage` | Admin Cookie | Per-slot ciphertext distribution, SQLite main/WAL/freelist breakdown, reclaimable GC counts |
 | `POST` | `/api/admin/maintenance/gc` | Admin Cookie + CSRF | Trigger immediate garbage collection and return reclaimed row counts |
-| `GET` | `/api/admin/audit` | Admin Cookie | Paginated privacy-masked security & admin audit log (`?action=&page=&limit=`) |
+| `POST` | `/api/admin/maintenance/checkpoint` | Admin Cookie + CSRF | Run `PRAGMA wal_checkpoint(TRUNCATE)` + `PRAGMA optimize` and return updated DB byte sizes |
+| `GET` | `/api/admin/maintenance/backup` | Admin Cookie | Stream a transactionally consistent `VACUUM INTO` SQLite `.db` backup download (audited) |
+| `GET` | `/api/admin/audit` | Admin Cookie | Paginated privacy-masked security & admin audit log (`?action=&status=&page=&limit=`) |
 | `GET` | `/api/admin/config` | Admin Cookie | Read-only sanitized runtime config (secrets strictly boolean status only) |
 | `POST` | `/api/admin/mailer/test` | Admin Cookie + CSRF | Send a live test email via configured SMTP/Resend mailer (rate-limited) |

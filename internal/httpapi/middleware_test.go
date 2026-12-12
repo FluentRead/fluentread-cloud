@@ -1,8 +1,13 @@
 package httpapi
 
 import (
+	"bytes"
+	"compress/gzip"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"fluentread-cloud/internal/config"
@@ -109,5 +114,77 @@ func TestMatchCORSOriginRejectsPrefixBypass(t *testing.T) {
 	}
 	if !matchCORSOrigin("chrome-extension://anyid", naiveWildcards, config.EnvDev) {
 		t.Fatal("chrome-extension://* should match in dev")
+	}
+}
+
+func TestParseIPRejectsZonedIPv6AndAdminCORSBlocked(t *testing.T) {
+	if _, ok := parseIPFromRemoteAddr("fe80::1%eth0"); ok {
+		t.Fatal("expected zoned IPv6 address to be rejected")
+	}
+	if _, ok := parseIPFromRemoteAddr("[fe80::1%eth0]:8080"); ok {
+		t.Fatal("expected zoned IPv6 host:port to be rejected")
+	}
+
+	s := &Server{
+		cfg: config.DefaultForEnv(config.EnvDev),
+	}
+	handler := s.corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Cross-origin preflight to /api/admin/* must be rejected with 403 and no ACAO.
+	req := httptest.NewRequest(http.MethodOptions, "http://cloud.local/api/admin/overview", nil)
+	req.Header.Set("Origin", "http://localhost:5173")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin OPTIONS /api/admin/overview, got %d", rec.Code)
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("admin endpoint must never emit Access-Control-Allow-Origin")
+	}
+}
+
+func TestGzipMiddlewareAndRecoveryRequestID(t *testing.T) {
+	var logBuf bytes.Buffer
+	s := &Server{
+		cfg:    config.DefaultForEnv(config.EnvTest),
+		logger: slog.New(slog.NewJSONHandler(&logBuf, nil)),
+	}
+
+	// 1. Gzip compresses JSON when Accept-Encoding: gzip is set.
+	gzHandler := s.gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"message": strings.Repeat("hello-fluentread ", 20)})
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/public/info", nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+	rec := httptest.NewRecorder()
+	gzHandler.ServeHTTP(rec, req)
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding: gzip, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("open gzip reader: %v", err)
+	}
+	plain, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || !strings.Contains(string(plain), "hello-fluentread") {
+		t.Fatalf("unexpected gunzipped body: %q err=%v", string(plain), err)
+	}
+
+	// 2. Recovery inside RequestID logs real request_id on panic.
+	panicHandler := s.requestIDMiddleware(s.accessLogMiddleware(s.recoveryMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic("boom-test-panic")
+	}))))
+	req2 := httptest.NewRequest(http.MethodGet, "/panic-test", nil)
+	req2.Header.Set("X-Request-Id", "req-panic-12345")
+	rec2 := httptest.NewRecorder()
+	panicHandler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on panic, got %d", rec2.Code)
+	}
+	if !strings.Contains(logBuf.String(), `"request_id":"req-panic-12345"`) {
+		t.Fatalf("expected real request_id in panic log, got: %s", logBuf.String())
 	}
 }

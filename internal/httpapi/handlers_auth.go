@@ -1,7 +1,11 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
+	"strings"
+
+	"fluentread-cloud/internal/domain"
 )
 
 const maxAuthBodyBytes int64 = 16 * 1024
@@ -52,6 +56,10 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.auth.VerifyOTP(r.Context(), req.Email, req.Code, req.DeviceName, req.Platform)
 	if err != nil {
+		var apiErr *domain.APIError
+		if errors.As(err, &apiErr) && apiErr.Code == domain.ErrCodeOTPMaxAttempts {
+			s.recordAudit(r, "user", "otp_max_attempts", maskEmailAddress(req.Email), "failed", "otp verification attempts exhausted")
+		}
 		s.writeError(w, r, err)
 		return
 	}
@@ -82,6 +90,10 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.auth.Refresh(r.Context(), req.RefreshToken)
 	if err != nil {
+		var apiErr *domain.APIError
+		if errors.As(err, &apiErr) && apiErr.Code == domain.ErrCodeRefreshTokenReuse {
+			s.recordAudit(r, "user", "refresh_token_reuse", "session_family", "failed", "replayed refresh token revoked session family")
+		}
 		s.writeError(w, r, err)
 		return
 	}
@@ -96,6 +108,20 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
+	principal, _ := principalFromContext(r.Context())
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if sessionID == "" {
+		s.writeError(w, r, domain.ErrInvalidRequest("session id is required", nil))
+		return
+	}
+	if err := s.auth.RevokeUserSession(r.Context(), principal.UserID, sessionID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

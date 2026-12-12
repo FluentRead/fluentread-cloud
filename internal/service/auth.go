@@ -76,7 +76,10 @@ type AuthService struct {
 	mailer            mailer.Mailer
 	otpSendLimiter    *EmailOTPLimiter
 	stepUpUserLimiter *EmailOTPLimiter
+	globalOTPLimiter  *EmailOTPLimiter
 	otpVerifyLimiter  *KeyedRateLimiter
+	allowedEmails     map[string]struct{}
+	allowedDomains    map[string]struct{}
 	now               func() time.Time
 	graceKey          [32]byte
 }
@@ -90,14 +93,38 @@ func NewAuthService(cfg config.Config, st store.Store, m mailer.Mailer) *AuthSer
 	if verifyRPM >= 100 {
 		verifyBurst = verifyRPM
 	}
-	graceKey := sha256.Sum256([]byte(cfg.JWTSecret + "|refresh-grace-v1"))
+	globalMax := cfg.GlobalOTPMaxPerHour
+	if globalMax <= 0 {
+		globalMax = 60
+	}
+	mac := hmac.New(sha256.New, []byte(cfg.JWTSecret))
+	mac.Write([]byte("fluentread:refresh-grace:v1"))
+	var graceKey [32]byte
+	copy(graceKey[:], mac.Sum(nil))
+
+	allowedEmails := make(map[string]struct{}, len(cfg.AllowedEmails))
+	for _, e := range cfg.AllowedEmails {
+		if norm := strings.ToLower(strings.TrimSpace(e)); norm != "" {
+			allowedEmails[norm] = struct{}{}
+		}
+	}
+	allowedDomains := make(map[string]struct{}, len(cfg.AllowedEmailDomains))
+	for _, d := range cfg.AllowedEmailDomains {
+		if norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(d)), "@"); norm != "" {
+			allowedDomains[norm] = struct{}{}
+		}
+	}
+
 	return &AuthService{
 		cfg:               cfg,
 		store:             st,
 		mailer:            m,
 		otpSendLimiter:    NewEmailOTPLimiter(cfg.OTPEmailCooldown, cfg.OTPEmailMaxPerHour, 10000),
 		stepUpUserLimiter: NewEmailOTPLimiter(cfg.OTPEmailCooldown, cfg.OTPEmailMaxPerHour, 10000),
+		globalOTPLimiter:  NewEmailOTPLimiter(0, globalMax, 4),
 		otpVerifyLimiter:  NewKeyedRateLimiter(verifyRPM, verifyBurst, 10000, 15*time.Minute),
+		allowedEmails:     allowedEmails,
+		allowedDomains:    allowedDomains,
 		now:               time.Now,
 		graceKey:          graceKey,
 	}
@@ -109,17 +136,22 @@ func (s *AuthService) SetClock(fn func() time.Time) {
 		s.now = fn
 		s.otpSendLimiter.SetClock(fn)
 		s.stepUpUserLimiter.SetClock(fn)
+		s.globalOTPLimiter.SetClock(fn)
 		s.otpVerifyLimiter.SetClock(fn)
 	}
 }
 
-func normalizeEmail(raw string) (string, error) {
+// NormalizeEmail validates and canonicalizes an email address, rejecting control chars and invalid formats.
+func NormalizeEmail(raw string) (string, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(raw))
 	if trimmed == "" || len(trimmed) > 254 {
 		return "", domain.ErrInvalidEmail("invalid email address")
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n") {
-		return "", domain.ErrInvalidEmail("invalid email address")
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c < 0x20 || c == 0x7f || c == ' ' {
+			return "", domain.ErrInvalidEmail("invalid email address")
+		}
 	}
 	addr, err := mail.ParseAddress(trimmed)
 	if err != nil || addr.Address != trimmed {
@@ -132,13 +164,79 @@ func normalizeEmail(raw string) (string, error) {
 	return trimmed, nil
 }
 
+func (s *AuthService) checkRegistrationAndSuspension(ctx context.Context, email string) error {
+	user, err := s.store.GetUserByEmail(ctx, email)
+	if err == nil {
+		if user.IsSuspended() {
+			return domain.ErrAccountSuspended()
+		}
+		// Existing active users can always sign in regardless of registration mode or max_users.
+		return nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+
+	// New user registration checks.
+	mode := s.cfg.RegistrationMode
+	if mode == "" {
+		mode = config.RegistrationOpen
+	}
+	switch mode {
+	case config.RegistrationClosed:
+		return domain.ErrRegistrationClosed()
+	case config.RegistrationAllowlist:
+		if !s.isEmailAllowlisted(email) {
+			return domain.ErrEmailNotAllowed()
+		}
+	}
+
+	if s.cfg.MaxUsers > 0 {
+		cnt, err := s.store.CountUsers(ctx)
+		if err != nil {
+			return err
+		}
+		if cnt >= int64(s.cfg.MaxUsers) {
+			return domain.ErrRegistrationLimitReached()
+		}
+	}
+	return nil
+}
+
+func (s *AuthService) isEmailAllowlisted(email string) bool {
+	if _, ok := s.allowedEmails[email]; ok {
+		return true
+	}
+	if idx := strings.LastIndexByte(email, '@'); idx >= 0 && idx+1 < len(email) {
+		domainPart := email[idx+1:]
+		if _, ok := s.allowedDomains[domainPart]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *AuthService) RequestOTP(ctx context.Context, rawEmail string) (RequestOTPResponse, error) {
-	email, err := normalizeEmail(rawEmail)
+	email, err := NormalizeEmail(rawEmail)
 	if err != nil {
 		return RequestOTPResponse{}, err
 	}
 
-	if ok, retryAfter := s.otpSendLimiter.Allow(email); !ok {
+	if err := s.checkRegistrationAndSuspension(ctx, email); err != nil {
+		return RequestOTPResponse{}, err
+	}
+
+	emailPurposeKey := email + "|" + domain.OTPPurposeLogin
+	if ok, retryAfter := s.otpSendLimiter.Check(emailPurposeKey); !ok {
+		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
+	}
+	if ok, retryAfter := s.globalOTPLimiter.Check("global"); !ok {
+		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
+	}
+	if ok, retryAfter := s.otpSendLimiter.Allow(emailPurposeKey); !ok {
+		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
+	}
+	if ok, retryAfter := s.globalOTPLimiter.Allow("global"); !ok {
 		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
 	}
 
@@ -160,11 +258,30 @@ func (s *AuthService) RequestStepUpOTP(ctx context.Context, userID, rawPurpose s
 		}
 		return RequestOTPResponse{}, err
 	}
+	if user.IsSuspended() {
+		return RequestOTPResponse{}, domain.ErrAccountSuspended()
+	}
 
-	if ok, retryAfter := s.stepUpUserLimiter.Allow(userID); !ok {
+	userPurposeKey := userID + "|" + purpose
+	emailPurposeKey := user.Email + "|" + purpose
+	// Check all limiters before consuming tokens so a rejection never double-penalizes.
+	if ok, retryAfter := s.stepUpUserLimiter.Check(userPurposeKey); !ok {
 		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
 	}
-	if ok, retryAfter := s.otpSendLimiter.Allow(user.Email); !ok {
+	if ok, retryAfter := s.otpSendLimiter.Check(emailPurposeKey); !ok {
+		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
+	}
+	if ok, retryAfter := s.globalOTPLimiter.Check("global"); !ok {
+		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
+	}
+
+	if ok, retryAfter := s.stepUpUserLimiter.Allow(userPurposeKey); !ok {
+		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
+	}
+	if ok, retryAfter := s.otpSendLimiter.Allow(emailPurposeKey); !ok {
+		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
+	}
+	if ok, retryAfter := s.globalOTPLimiter.Allow("global"); !ok {
 		return RequestOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
 	}
 
@@ -209,13 +326,17 @@ func (s *AuthService) issueOTP(ctx context.Context, email, purpose string) (Requ
 }
 
 func (s *AuthService) VerifyOTP(ctx context.Context, rawEmail, rawCode, deviceName, platform string) (VerifyOTPResponse, error) {
-	email, err := normalizeEmail(rawEmail)
+	email, err := NormalizeEmail(rawEmail)
 	if err != nil {
 		return VerifyOTPResponse{}, err
 	}
 
 	if ok, retryAfter := s.otpVerifyLimiter.Allow(email); !ok {
 		return VerifyOTPResponse{}, domain.ErrRateLimited(int(retryAfter.Seconds()))
+	}
+
+	if err := s.checkRegistrationAndSuspension(ctx, email); err != nil {
+		return VerifyOTPResponse{}, err
 	}
 
 	code := strings.TrimSpace(rawCode)
@@ -239,6 +360,11 @@ func (s *AuthService) VerifyOTP(ctx context.Context, rawEmail, rawCode, deviceNa
 		return VerifyOTPResponse{}, domain.ErrInvalidOTP(unifiedInvalidOTPMessage)
 	}
 
+	// Re-verify registration gate / suspension / max_users immediately before creating or updating the user.
+	if err := s.checkRegistrationAndSuspension(ctx, email); err != nil {
+		return VerifyOTPResponse{}, err
+	}
+
 	newUserID, err := generateUUID()
 	if err != nil {
 		return VerifyOTPResponse{}, err
@@ -246,6 +372,9 @@ func (s *AuthService) VerifyOTP(ctx context.Context, rawEmail, rawCode, deviceNa
 	user, err := s.store.UpsertUserByEmail(ctx, newUserID, email, now)
 	if err != nil {
 		return VerifyOTPResponse{}, err
+	}
+	if user.IsSuspended() {
+		return VerifyOTPResponse{}, domain.ErrAccountSuspended()
 	}
 
 	sessionID, err := generateUUID()
@@ -320,6 +449,9 @@ func (s *AuthService) VerifyStepUpOTP(ctx context.Context, userID, purpose, rawC
 			return "", domain.ErrUnauthorized("user account not found")
 		}
 		return "", err
+	}
+	if user.IsSuspended() {
+		return "", domain.ErrAccountSuspended()
 	}
 
 	if ok, retryAfter := s.otpVerifyLimiter.Allow(user.Email); !ok {
@@ -419,17 +551,36 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefreshToken string) (Refr
 		return RefreshResponse{}, err
 	}
 
+	refreshExpiresIn := int(s.cfg.RefreshTokenTTL.Seconds())
+	if !outcome.RefreshExpiresAt.IsZero() {
+		rem := int(outcome.RefreshExpiresAt.Sub(now).Seconds())
+		if rem < 0 {
+			rem = 0
+		}
+		refreshExpiresIn = rem
+	}
+
 	return RefreshResponse{
 		AccessToken:      accessToken,
 		AccessExpiresIn:  int(s.cfg.AccessTokenTTL.Seconds()),
 		RefreshToken:     returnedRefresh,
-		RefreshExpiresIn: int(s.cfg.RefreshTokenTTL.Seconds()),
+		RefreshExpiresIn: refreshExpiresIn,
 		SessionID:        outcome.SessionID,
 	}, nil
 }
 
 func (s *AuthService) Logout(ctx context.Context, sessionID string) error {
 	return s.store.RevokeSession(ctx, sessionID, s.now().UTC())
+}
+
+func (s *AuthService) RevokeUserSession(ctx context.Context, userID, sessionID string) error {
+	if err := s.store.RevokeSessionForUser(ctx, userID, sessionID, s.now().UTC()); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.ErrNotFound("session not found")
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *AuthService) LogoutAll(ctx context.Context, userID string) error {
@@ -604,10 +755,11 @@ func generateUUID() (string, error) {
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-func sanitizeLabel(s string, maxLen int) string {
+func sanitizeLabel(s string, maxRunes int) string {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) > maxLen {
-		return trimmed[:maxLen]
+	runes := []rune(trimmed)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
 	}
 	return trimmed
 }

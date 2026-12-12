@@ -197,6 +197,44 @@ func (l *EmailOTPLimiter) SetClock(fn func() time.Time) {
 	l.now = fn
 }
 
+// Check inspects whether key would be allowed without consuming a quota slot.
+func (l *EmailOTPLimiter) Check(key string) (allowed bool, retryAfter time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.now()
+	cutoff := now.Add(-l.window)
+	l.evictExpiredTailLocked(cutoff)
+
+	elem, ok := l.entries[key]
+	if !ok {
+		return true, 0
+	}
+	entry := elem.Value.(*emailOTPEntry)
+	kept := entry.timestamps[:0]
+	for _, ts := range entry.timestamps {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	entry.timestamps = kept
+
+	if l.cooldown > 0 && len(entry.timestamps) > 0 {
+		lastSent := entry.timestamps[len(entry.timestamps)-1]
+		elapsed := now.Sub(lastSent)
+		if elapsed < l.cooldown {
+			return false, roundUpSeconds(l.cooldown - elapsed)
+		}
+	}
+	if len(entry.timestamps) >= l.maxPerHour {
+		oldest := entry.timestamps[0]
+		wait := oldest.Add(l.window).Sub(now)
+		return false, roundUpSeconds(wait)
+	}
+	return true, 0
+}
+
+// Allow checks whether key may send an OTP and records the send atomically if allowed.
 func (l *EmailOTPLimiter) Allow(key string) (allowed bool, retryAfter time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

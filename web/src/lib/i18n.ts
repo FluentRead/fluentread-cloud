@@ -4,11 +4,31 @@ export type Locale = 'zh' | 'en';
 
 const STORAGE_KEY = 'fr-cloud-locale';
 
+function readStoredLocale(): string | null {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredLocale(next: Locale) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, next);
+  } catch {
+    // Ignore storage quota or privacy-mode restrictions.
+  }
+}
+
 function detectInitialLocale(): Locale {
   if (typeof window === 'undefined') return 'en';
-  const saved = window.localStorage.getItem(STORAGE_KEY);
+  const saved = readStoredLocale();
   if (saved === 'zh' || saved === 'en') return saved;
-  return window.navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  try {
+    return window.navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  } catch {
+    return 'en';
+  }
 }
 
 export const locale = ref<Locale>(detectInitialLocale());
@@ -16,7 +36,7 @@ export const locale = ref<Locale>(detectInitialLocale());
 export function setLocale(next: Locale) {
   locale.value = next;
   if (typeof window !== 'undefined') {
-    window.localStorage.setItem(STORAGE_KEY, next);
+    writeStoredLocale(next);
   }
 }
 
@@ -28,23 +48,38 @@ const messages: Record<Locale, Record<string, string>> = {
   zh: {
     brandSub: '零知识加密云同步',
     statusOnline: '服务在线',
+    statusChecking: '检测中…',
+    statusOffline: '服务不可达',
     zkBadge: '零知识端到端加密',
     adminConsole: '管理后台',
     backToPortal: '返回状态页',
     signOut: '退出登录',
     refresh: '刷新',
+    retry: '重试',
     copy: '复制',
     copied: '已复制',
+    copyFailed: '复制失败，请手动选中复制',
     save: '保存',
     cancel: '取消',
     close: '关闭',
     delete: '删除',
     loading: '加载中…',
     noData: '暂无数据',
+    unlimited: '不限',
+    none: '无',
+    errLoadFailed: '加载失败：{msg}',
+    errActionFailed: '操作失败：{msg}',
+    errNetwork: '网络异常，请检查服务是否在线',
+
+    // Registration modes
+    regModeOpen: '开放注册',
+    regModeAllowlist: '白名单注册',
+    regModeClosed: '已关闭注册',
 
     // Portal
     portalTitle: '端到端加密云备份节点',
     portalDesc: '所有配置与生词本仅在本地加盐加密后上传，服务端只保存不可读密文。',
+    portalOfflineDesc: '无法连接到节点状态接口，请稍后重试。',
     endpointLabel: '服务地址',
     endpointHint: '复制下方地址，粘贴到 FluentRead 扩展「云备份 → FluentRead 云 → 服务地址」',
     zkStep1Title: '本地加盐加密',
@@ -88,19 +123,26 @@ const messages: Record<Locale, Record<string, string>> = {
     // Overview
     kpiAccounts: '注册账户',
     kpiVaultsSub: '已初始化 {n} 个保险库',
+    kpiSuspendedSub: '{n} 已停用',
     kpiStorage: '加密存储占用',
     kpiDbSize: 'SQLite 文件',
     kpiSessions: '活跃设备会话',
     kpiSyncs24h: '近 24h 同步 {n} 个槽位',
     kpiSnapshots: '历史归档快照',
     kpiSlotsSub: '{n} 个活跃槽位',
+    capacityUsers: '账户容量 {used} / {max}',
+    capacityStorage: '实例容量 {used} / {max}',
     topConsumersTitle: '存储占用排行',
     topConsumersEmpty: '尚未有用户上传加密备份',
     postureTitle: '运行与安全态势',
     postureZk: '零知识端到端加密',
     postureSecureDelete: 'SQLite 覆零擦除 (secure_delete)',
-    postureHsts: '生产 HTTPS / HSTS',
+    postureHsts: 'HTTPS / HSTS',
+    postureHttpsActive: 'HTTPS 已启用',
+    postureHttpsDev: 'HTTPS (开发态)',
     postureMailer: '发信通道',
+    postureMailerNonProd: '非生产',
+    postureRegistration: '注册策略',
     postureJanitor: '自动垃圾回收 (GC)',
     postureProxies: '可信反向代理',
     postureEnabled: '已启用',
@@ -111,7 +153,15 @@ const messages: Record<Locale, Record<string, string>> = {
 
     // Users
     usersSearchPlaceholder: '按邮箱或用户 ID 搜索…',
+    clearSearch: '清除搜索',
     usersCount: '共 {n} 位用户',
+    filterAll: '全部',
+    filterActive: '正常',
+    filterSuspended: '已停用',
+    filterNearQuota: '临近配额',
+    filterUninit: '未初始化',
+    statusActive: '正常',
+    statusSuspended: '已停用',
     colAccount: '账户',
     colVault: '保险库',
     colStorage: '配额用量',
@@ -130,19 +180,33 @@ const messages: Record<Locale, Record<string, string>> = {
     // User Drawer
     drawerTitle: '账户元数据详情',
     drawerZkBanner: '零知识保护：以下仅展示密文大小、哈希前缀与设备元数据，服务端无法解密任何用户内容。',
+    drawerSuspendBtn: '停用账户',
+    drawerEnableBtn: '恢复启用',
+    drawerSuspendedToast: '已停用该账户并吊销全部会话',
+    drawerEnabledToast: '账户已恢复正常状态',
     drawerQuotaTitle: '存储配额管理',
+    drawerQuotaSplit: '活跃 {active} · 快照 {snap}',
     drawerQuotaDefault: '默认',
     drawerQuotaReset: '恢复默认',
     drawerQuotaSaved: '配额已更新并即时生效',
+    drawerQuotaRangeErr: '配额必须在 0.0625 MB (64 KiB) 到 1024 MB 之间',
     drawerVaultMeta: '加密参数元数据',
     drawerSlotsTitle: '加密槽位',
     drawerSnapshotsTitle: '历史归档快照',
     drawerSessionsTitle: '活跃设备会话',
     drawerRevokeAll: '吊销全部设备',
+    drawerRevokeSession: '吊销此设备',
     drawerRevokedToast: '已立即吊销该用户全部设备会话',
+    drawerSessionRevokedToast: '已吊销该设备会话',
     drawerDangerTitle: '危险操作',
+    drawerResetVaultBtn: '重置保险库',
+    drawerResetVaultDesc: '清空全部密文槽位与归档快照并吊销会话，保留账户与自定义配额。',
     drawerDangerDesc: '永久删除账户、全部密文槽位、历史快照与登录会话，SQLite 自动覆零擦除。',
     drawerDeleteBtn: '永久删除账户',
+    resetModalTitle: '确认重置保险库',
+    resetModalPrompt: '此操作将清空该用户全部密文与快照（保留账户与配额）。请输入完整邮箱 {email} 以确认：',
+    resetModalConfirm: '确认重置保险库',
+    resetVaultToast: '保险库已重置，用户可重新设置本地加密口令',
     deleteModalTitle: '确认永久删除账户',
     deleteModalPrompt: '此操作不可恢复。请输入完整邮箱 {email} 以确认删除：',
     deleteModalConfirm: '确认永久删除',
@@ -152,10 +216,20 @@ const messages: Record<Locale, Record<string, string>> = {
     storageTotalEncrypted: '加密密文总量',
     storageActiveVsSnap: '活跃 {active} · 快照 {snap}',
     storageDbDisk: 'SQLite 磁盘体积',
+    storageDbBreakdown: '主库 {main} · WAL {wal} · 空闲 {free}',
     storageDbMeta: 'WAL 模式 · 0600 权限 · 覆零擦除',
     storagePendingGc: '待回收过期记录',
     storagePendingHint: '后台每 10 分钟自动清理，也可随时手动执行',
     storageBySlot: '各槽位密文分布',
+    storageLegendActive: '活跃',
+    storageLegendSnapshots: '快照',
+    storageMaintTitle: 'SQLite 维护与备份',
+    checkpointBtn: '合并 WAL',
+    checkpointing: '合并中…',
+    checkpointDone: 'WAL 检查点完成（主库 {main} · WAL {wal}）',
+    backupBtn: '下载备份 (.db)',
+    backingUp: '生成备份中…',
+    backupDone: '一致性 SQLite 备份已开始下载',
     slotSettings: '扩展配置 (settings)',
     slotVocabulary: '生词本 (vocabulary)',
     slotCorrections: '纠错词典 (corrections)',
@@ -175,17 +249,28 @@ const messages: Record<Locale, Record<string, string>> = {
     tabConfig: '运行配置',
     tabMailer: '邮件发信测试',
     auditFilterAll: '全部事件',
+    auditStatusAll: '全部状态',
+    auditStatusOk: '成功 (ok)',
+    auditStatusFailed: '失败 (failed)',
+    auditStatusRateLimited: '限流 (rate_limited)',
     auditEmpty: '暂无审计记录',
     configReadonlyHint: '只读运行态快照。所有密钥仅展示是否已配置，永不暴露明文。',
     configRuntime: '运行环境',
     configQuotas: '配额与上限',
     configRateLimits: '限流与防滥用',
     configSecrets: '密钥与网络边界',
+    configShowAdminLink: '状态页管理入口',
+    configAllowedEmails: '邮箱白名单数量',
+    configAllowedDomains: '允许邮箱域名',
+    configTrustedProxies: '可信反向代理',
+    configVisible: '显示',
+    configHidden: '隐藏',
     secretConfigured: '已配置',
     secretDevDefault: '开发默认值',
     secretNotSet: '未设置',
     mailerTestTitle: '验证邮件发信通道',
     mailerTestDesc: '向指定邮箱发送一封测试邮件，立即确认 SMTP 或 Resend 配置可用。',
+    mailerConsoleNote: '当前处于 {mode} 模式：测试邮件不会发往外部邮箱，而是直接输出到服务端标准输出 / 日志中。',
     mailerModeLabel: '当前模式',
     mailerFromLabel: '发件人',
     mailerToPlaceholder: '输入接收测试邮件的邮箱地址',
@@ -196,22 +281,38 @@ const messages: Record<Locale, Record<string, string>> = {
   en: {
     brandSub: 'Zero-Knowledge Encrypted Sync',
     statusOnline: 'Online',
+    statusChecking: 'Checking…',
+    statusOffline: 'Offline',
     zkBadge: 'Zero-Knowledge E2EE',
     adminConsole: 'Admin Console',
     backToPortal: 'Status Portal',
     signOut: 'Sign Out',
     refresh: 'Refresh',
+    retry: 'Retry',
     copy: 'Copy',
     copied: 'Copied',
+    copyFailed: 'Copy failed — select and copy manually',
     save: 'Save',
     cancel: 'Cancel',
     close: 'Close',
     delete: 'Delete',
     loading: 'Loading…',
     noData: 'No data yet',
+    unlimited: 'Unlimited',
+    none: 'None',
+    errLoadFailed: 'Failed to load: {msg}',
+    errActionFailed: 'Action failed: {msg}',
+    errNetwork: 'Network error — check if the server is reachable',
 
+    // Registration modes
+    regModeOpen: 'Open',
+    regModeAllowlist: 'Allowlist Only',
+    regModeClosed: 'Registration Closed',
+
+    // Portal
     portalTitle: 'Zero-Knowledge Cloud Sync Node',
     portalDesc: 'Settings and wordbooks are salted and encrypted locally before upload. This server stores opaque ciphertext only.',
+    portalOfflineDesc: 'Unable to reach the node status endpoint. Please retry shortly.',
     endpointLabel: 'Server Endpoint',
     endpointHint: 'Copy this URL and paste it in FluentRead Options → Cloud Backup → FluentRead Cloud → Server URL',
     zkStep1Title: 'Local Salt & Key',
@@ -230,6 +331,7 @@ const messages: Record<Locale, Record<string, string>> = {
     step3: 'Sign in with Email OTP and set a local passphrase to enable E2EE sync',
     adminDisabledHint: 'Admin disabled',
 
+    // Login
     loginTitle: 'Admin Sign In',
     loginSub: 'Ciphertext metadata & operational controls only — zero access to user plaintext',
     tokenLabel: 'Admin Token (ADMIN_TOKEN)',
@@ -243,6 +345,7 @@ const messages: Record<Locale, Record<string, string>> = {
     loginErrRateLimit: 'Too many attempts — please try again shortly',
     loginErrGeneric: 'Sign-in failed, please retry',
 
+    // Nav
     navOverview: 'Overview',
     navUsers: 'Users & Quotas',
     navStorage: 'Storage & GC',
@@ -250,21 +353,29 @@ const messages: Record<Locale, Record<string, string>> = {
     sidebarZkTitle: 'Zero-Knowledge Boundary',
     sidebarZkDesc: 'Metadata only — no keys or plaintext',
 
+    // Overview
     kpiAccounts: 'Accounts',
     kpiVaultsSub: '{n} initialized vaults',
+    kpiSuspendedSub: '{n} suspended',
     kpiStorage: 'Encrypted Storage',
     kpiDbSize: 'SQLite file',
     kpiSessions: 'Active Sessions',
     kpiSyncs24h: '{n} slot syncs (24h)',
     kpiSnapshots: 'Archived Snapshots',
     kpiSlotsSub: '{n} active slots',
+    capacityUsers: 'User cap {used} / {max}',
+    capacityStorage: 'Total cap {used} / {max}',
     topConsumersTitle: 'Top Storage Usage',
     topConsumersEmpty: 'No encrypted backups uploaded yet',
     postureTitle: 'Runtime & Security Posture',
     postureZk: 'Zero-Knowledge E2EE',
     postureSecureDelete: 'SQLite secure_delete',
-    postureHsts: 'Production HTTPS / HSTS',
+    postureHsts: 'HTTPS / HSTS',
+    postureHttpsActive: 'HTTPS Active',
+    postureHttpsDev: 'HTTPS (Dev)',
     postureMailer: 'Mailer Pipeline',
+    postureMailerNonProd: 'Non-Prod',
+    postureRegistration: 'Registration',
     postureJanitor: 'Auto GC Janitor',
     postureProxies: 'Trusted Proxies',
     postureEnabled: 'Enabled',
@@ -273,8 +384,17 @@ const messages: Record<Locale, Record<string, string>> = {
     postureDirect: 'Direct',
     uptimeLabel: 'Uptime',
 
+    // Users
     usersSearchPlaceholder: 'Search by email or user ID…',
+    clearSearch: 'Clear search',
     usersCount: '{n} accounts',
+    filterAll: 'All',
+    filterActive: 'Active',
+    filterSuspended: 'Suspended',
+    filterNearQuota: 'Near Quota',
+    filterUninit: 'Uninit',
+    statusActive: 'Active',
+    statusSuspended: 'Suspended',
     colAccount: 'Account',
     colVault: 'Vault',
     colStorage: 'Quota Usage',
@@ -290,33 +410,59 @@ const messages: Record<Locale, Record<string, string>> = {
     nextPage: 'Next',
     pageInfo: 'Page {page} / {total}',
 
+    // User Drawer
     drawerTitle: 'Account Metadata',
     drawerZkBanner: 'Zero-Knowledge Guarantee: Only encrypted sizes, hash prefixes, and session metadata exist on the server.',
+    drawerSuspendBtn: 'Suspend',
+    drawerEnableBtn: 'Re-enable',
+    drawerSuspendedToast: 'Account suspended and all sessions revoked',
+    drawerEnabledToast: 'Account re-enabled',
     drawerQuotaTitle: 'Storage Quota Override',
+    drawerQuotaSplit: 'Active {active} · Snapshots {snap}',
     drawerQuotaDefault: 'Default',
     drawerQuotaReset: 'Reset Default',
     drawerQuotaSaved: 'Quota updated and enforced immediately',
+    drawerQuotaRangeErr: 'Quota must be between 0.0625 MB (64 KiB) and 1024 MB',
     drawerVaultMeta: 'Vault KDF Metadata',
     drawerSlotsTitle: 'Encrypted Slots',
     drawerSnapshotsTitle: 'Archived Snapshots',
     drawerSessionsTitle: 'Active Device Sessions',
     drawerRevokeAll: 'Revoke All',
+    drawerRevokeSession: 'Revoke session',
     drawerRevokedToast: 'All device sessions revoked immediately',
+    drawerSessionRevokedToast: 'Device session revoked',
     drawerDangerTitle: 'Danger Zone',
+    drawerResetVaultBtn: 'Reset Vault',
+    drawerResetVaultDesc: 'Erase all encrypted slots and snapshots and revoke sessions while keeping the account and custom quota.',
     drawerDangerDesc: 'Permanently delete this account, all encrypted slots, snapshots, and sessions with zero-fill erasure.',
     drawerDeleteBtn: 'Delete Account',
+    resetModalTitle: 'Confirm Vault Reset',
+    resetModalPrompt: 'This erases all encrypted slots and snapshots (account and quota remain). Type {email} to confirm:',
+    resetModalConfirm: 'Reset Vault',
+    resetVaultToast: 'Vault reset — user can set a new local passphrase',
     deleteModalTitle: 'Confirm Account Deletion',
     deleteModalPrompt: 'This cannot be undone. Type {email} to confirm permanent erasure:',
     deleteModalConfirm: 'Permanently Delete',
     deletedToast: 'Account and encrypted data purged',
 
+    // Storage
     storageTotalEncrypted: 'Total Ciphertext',
     storageActiveVsSnap: 'Active {active} · Snapshots {snap}',
     storageDbDisk: 'SQLite Size on Disk',
+    storageDbBreakdown: 'Main {main} · WAL {wal} · Freelist {free}',
     storageDbMeta: 'WAL mode · 0600 perms · secure_delete',
     storagePendingGc: 'Pending Reclaimable Rows',
     storagePendingHint: 'Auto-purged every 10 min, or trigger manually below',
     storageBySlot: 'Ciphertext Distribution by Slot',
+    storageLegendActive: 'Active',
+    storageLegendSnapshots: 'Snapshots',
+    storageMaintTitle: 'SQLite Maintenance & Backup',
+    checkpointBtn: 'Checkpoint WAL',
+    checkpointing: 'Checkpointing…',
+    checkpointDone: 'WAL checkpoint complete (Main {main} · WAL {wal})',
+    backupBtn: 'Download Backup (.db)',
+    backingUp: 'Preparing backup…',
+    backupDone: 'Consistent SQLite backup download started',
     slotSettings: 'Settings (settings)',
     slotVocabulary: 'Vocabulary (vocabulary)',
     slotCorrections: 'Corrections (corrections)',
@@ -331,21 +477,33 @@ const messages: Record<Locale, Record<string, string>> = {
     gcIdem: 'Expired idempotency keys (>24h)',
     gcAudit: 'Old audit logs (>30d)',
 
+    // Security
     tabAudit: 'Audit Log',
     tabConfig: 'Runtime Config',
     tabMailer: 'Test Mailer',
     auditFilterAll: 'All Events',
+    auditStatusAll: 'All Status',
+    auditStatusOk: 'ok',
+    auditStatusFailed: 'failed',
+    auditStatusRateLimited: 'rate_limited',
     auditEmpty: 'No audit events recorded yet',
     configReadonlyHint: 'Read-only runtime snapshot. Secrets are reported strictly as configured status — never exposed.',
     configRuntime: 'Runtime',
     configQuotas: 'Quotas & Limits',
     configRateLimits: 'Rate Limits & Anti-Abuse',
     configSecrets: 'Secrets & Network Boundary',
+    configShowAdminLink: 'Portal Admin Link',
+    configAllowedEmails: 'Allowed Emails',
+    configAllowedDomains: 'Allowed Domains',
+    configTrustedProxies: 'Trusted Proxies',
+    configVisible: 'Visible',
+    configHidden: 'Hidden',
     secretConfigured: 'Configured',
     secretDevDefault: 'Dev Default',
     secretNotSet: 'Not Set',
     mailerTestTitle: 'Verify Email Delivery',
     mailerTestDesc: 'Send a test message through the active SMTP or Resend pipeline to confirm OTP delivery.',
+    mailerConsoleNote: 'Running in {mode} mode: test emails are printed to server stdout/logs rather than sent to an external inbox.',
     mailerModeLabel: 'Active Mode',
     mailerFromLabel: 'From Address',
     mailerToPlaceholder: 'recipient@example.com',

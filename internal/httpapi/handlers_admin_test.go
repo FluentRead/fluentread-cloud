@@ -80,6 +80,19 @@ func TestAdminDisabledByDefault(t *testing.T) {
 	if info["zero_knowledge"] != true {
 		t.Fatalf("expected zero_knowledge=true")
 	}
+	if _, hasMailerMode := info["mailer_mode"]; hasMailerMode {
+		t.Fatalf("public info must not expose mailer_mode, got %v", info["mailer_mode"])
+	}
+	if info["show_admin_link"] != true || info["registration_mode"] != "open" {
+		t.Fatalf("expected show_admin_link=true & registration_mode=open, got %+v", info)
+	}
+
+	// Dotfile path (e.g. /.gitkeep) must return 404, never 200!
+	dotResp := doJSONReq(t, h, http.MethodGet, "/.gitkeep", nil, nil, nil)
+	dotResp.Body.Close()
+	if dotResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for /.gitkeep, got %d", dotResp.StatusCode)
+	}
 
 	// Admin login returns 503 ADMIN_DISABLED.
 	loginResp := doJSONReq(t, h, http.MethodPost, "/api/admin/login", map[string]string{"token": "anything"}, map[string]string{
@@ -129,8 +142,41 @@ func TestAdminFullLifecycleAndPerUserQuotaEnforcement(t *testing.T) {
 	}
 	cookies := loginResp.Cookies()
 	loginResp.Body.Close()
-	if len(cookies) == 0 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
-		t.Fatalf("expected HttpOnly SameSite=Strict session cookie, got %+v", cookies)
+	if len(cookies) == 0 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/api/admin" || !cookies[0].Secure {
+		t.Fatalf("expected HttpOnly Secure Path=/api/admin SameSite=Strict session cookie, got %+v", cookies)
+	}
+
+	// 3b. Verify CSRF checks reject cross-site Sec-Fetch-Site, scheme mismatch, and cross-site GETs!
+	badFetch := doJSONReq(t, h, http.MethodPost, "/api/admin/maintenance/gc", nil, map[string]string{
+		"X-Requested-With": "FluentRead-Admin",
+		"Sec-Fetch-Site":   "cross-site",
+	}, cookies)
+	badFetch.Body.Close()
+	if badFetch.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got %d", badFetch.StatusCode)
+	}
+	badGet := doJSONReq(t, h, http.MethodGet, "/api/admin/overview", nil, map[string]string{
+		"Sec-Fetch-Site": "cross-site",
+	}, cookies)
+	badGet.Body.Close()
+	if badGet.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site admin GET, got %d", badGet.StatusCode)
+	}
+	badOriginScheme := doJSONReq(t, h, http.MethodPost, "/api/admin/maintenance/gc", nil, map[string]string{
+		"X-Requested-With": "FluentRead-Admin",
+		"Origin":           "https://cloud.local", // wire request is http://cloud.local
+	}, cookies)
+	badOriginScheme.Body.Close()
+	if badOriginScheme.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on Origin scheme mismatch, got %d", badOriginScheme.StatusCode)
+	}
+	badReferer := doJSONReq(t, h, http.MethodPost, "/api/admin/maintenance/gc", nil, map[string]string{
+		"X-Requested-With": "FluentRead-Admin",
+		"Referer":          "http://evil.example/admin",
+	}, cookies)
+	badReferer.Body.Close()
+	if badReferer.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin Referer, got %d", badReferer.StatusCode)
 	}
 
 	// 4. Create a normal user via OTP login + initialize vault + upload slot.
@@ -218,7 +264,12 @@ func TestAdminFullLifecycleAndPerUserQuotaEnforcement(t *testing.T) {
 		t.Fatalf("unexpected overview stats: %+v", ov.Stats)
 	}
 
-	// 6. Update Alice's custom quota to 2 MiB and verify /v1/vault/quota reflects it immediately!
+	// 6. Quota patch rejects empty {} body, accepts explicit value and explicit null.
+	emptyQuota := doJSONReq(t, h, http.MethodPatch, "/api/admin/users/"+authRes.User.ID+"/quota", map[string]any{}, csrf, cookies)
+	emptyQuota.Body.Close()
+	if emptyQuota.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty {} quota patch, got %d", emptyQuota.StatusCode)
+	}
 	customQuota := int64(2 * 1024 * 1024)
 	qPatch := doJSONReq(t, h, http.MethodPatch, "/api/admin/users/"+authRes.User.ID+"/quota", map[string]any{
 		"quota_bytes": customQuota,
@@ -309,5 +360,176 @@ func TestAdminFullLifecycleAndPerUserQuotaEnforcement(t *testing.T) {
 	afterLogout.Body.Close()
 	if afterLogout.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with revoked admin cookie, got %d", afterLogout.StatusCode)
+	}
+}
+
+func TestAdminV12SuspendResetVaultSingleSessionCheckpointBackupAndPersistentLogout(t *testing.T) {
+	const adminToken = "v12-super-secret-admin-token-for-testing-9999"
+	ctx := context.Background()
+	cfg := config.DefaultForEnv(config.EnvTest)
+	cfg.AdminToken = adminToken
+	cfg.MaxUsers = 25
+	cfg.MaxTotalStorageBytes = 50 * 1024 * 1024
+	cfg.SiteName = "FluentRead v1.2"
+	cfg.DBDSN = t.TempDir() + "/admin-v12.db"
+
+	st, err := sqlite.Open(ctx, cfg.DBDSN)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	m := mailer.NewStubMailer()
+	authSvc := service.NewAuthService(cfg, st, m)
+	vaultSvc := service.NewVaultService(cfg, st, authSvc)
+	srv := httpapi.NewServer(cfg, st, authSvc, vaultSvc, nil)
+	h := srv.Handler()
+	csrf := map[string]string{"X-Requested-With": "FluentRead-Admin"}
+
+	// Login as admin.
+	loginResp := doJSONReq(t, h, http.MethodPost, "/api/admin/login", map[string]string{"token": adminToken}, csrf, nil)
+	cookies := loginResp.Cookies()
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK || len(cookies) == 0 {
+		t.Fatalf("admin login failed: %d", loginResp.StatusCode)
+	}
+
+	// Create user with 2 sessions and initialized vault.
+	loginUser := func(email, device string) (string, string, string) {
+		r1 := doJSONReq(t, h, http.MethodPost, "/v1/auth/otp/request", map[string]string{"email": email}, nil, nil)
+		r1.Body.Close()
+		sent, _ := m.LastFor(email)
+		r2 := doJSONReq(t, h, http.MethodPost, "/v1/auth/otp/verify", map[string]string{
+			"email": email, "code": sent.Code, "device_name": device, "platform": "chrome",
+		}, nil, nil)
+		var out struct {
+			User        struct{ ID string `json:"id"` } `json:"user"`
+			AccessToken string                         `json:"access_token"`
+			SessionID   string                         `json:"session_id"`
+		}
+		_ = json.NewDecoder(r2.Body).Decode(&out)
+		r2.Body.Close()
+		return out.User.ID, out.AccessToken, out.SessionID
+	}
+
+	userID, tok1, sess1 := loginUser("bob@example.com", "Mac")
+	_, tok2, sess2 := loginUser("bob@example.com", "Linux")
+	_, tokOther, _ := loginUser("carol@example.com", "Windows")
+
+	// Initialize Bob's vault.
+	initResp := doJSONReq(t, h, http.MethodPut, "/v1/vault/meta", map[string]any{
+		"format": "fluentread-vault-meta", "version": 1, "vault_id": "vault_bob_0001", "vault_version": 1, "key_wrap_version": 1,
+		"kdf":         map[string]any{"alg": "pbkdf2-sha256", "iterations": 600000, "salt_b64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 32))},
+		"wrapped_vmk": map[string]any{"cipher": "AES-256-GCM", "iv_b64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 12)), "ciphertext_b64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 48))},
+	}, map[string]string{"Authorization": "Bearer " + tok1, "If-None-Match": "*"}, nil)
+	initResp.Body.Close()
+	if initResp.StatusCode != http.StatusCreated {
+		t.Fatalf("init vault failed: %d", initResp.StatusCode)
+	}
+
+	// 1. Client DELETE /v1/auth/sessions/{id}: Carol cannot revoke Bob's session (404); Bob can revoke sess2 (204).
+	crossRev := doJSONReq(t, h, http.MethodDelete, "/v1/auth/sessions/"+sess2, nil, map[string]string{"Authorization": "Bearer " + tokOther}, nil)
+	crossRev.Body.Close()
+	if crossRev.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when revoking another user's session, got %d", crossRev.StatusCode)
+	}
+	selfRev := doJSONReq(t, h, http.MethodDelete, "/v1/auth/sessions/"+sess2, nil, map[string]string{"Authorization": "Bearer " + tok1}, nil)
+	selfRev.Body.Close()
+	if selfRev.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on self session revoke, got %d", selfRev.StatusCode)
+	}
+	checkSess2 := doJSONReq(t, h, http.MethodGet, "/v1/vault/quota", nil, map[string]string{"Authorization": "Bearer " + tok2}, nil)
+	checkSess2.Body.Close()
+	if checkSess2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on revoked sess2, got %d", checkSess2.StatusCode)
+	}
+
+	// 2. Admin single-session revoke DELETE /api/admin/users/{id}/sessions/{sessionId}.
+	adminRevOne := doJSONReq(t, h, http.MethodDelete, "/api/admin/users/"+userID+"/sessions/"+sess1, nil, csrf, cookies)
+	adminRevOne.Body.Close()
+	if adminRevOne.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on admin single-session revoke, got %d", adminRevOne.StatusCode)
+	}
+
+	// Re-login Bob so he has an active session before admin vault reset.
+	_, tok3, _ := loginUser("bob@example.com", "iPad")
+
+	// 3. Admin reset vault (mismatch email 400, matching email 200 -> revokes ALL sessions + sends alert!).
+	badReset := doJSONReq(t, h, http.MethodPost, "/api/admin/users/"+userID+"/reset-vault", map[string]string{"confirm_email": "wrong@example.com"}, csrf, cookies)
+	badReset.Body.Close()
+	if badReset.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched confirm_email, got %d", badReset.StatusCode)
+	}
+	okReset := doJSONReq(t, h, http.MethodPost, "/api/admin/users/"+userID+"/reset-vault", map[string]string{"confirm_email": "bob@example.com"}, csrf, cookies)
+	var resetOut struct {
+		NextVaultVersion int `json:"next_vault_version"`
+	}
+	_ = json.NewDecoder(okReset.Body).Decode(&resetOut)
+	okReset.Body.Close()
+	if okReset.StatusCode != http.StatusOK || resetOut.NextVaultVersion != 2 {
+		t.Fatalf("expected 200 next_vault_version=2, got %d %+v", okReset.StatusCode, resetOut)
+	}
+	afterAdminReset := doJSONReq(t, h, http.MethodGet, "/v1/vault/quota", nil, map[string]string{"Authorization": "Bearer " + tok3}, nil)
+	afterAdminReset.Body.Close()
+	if afterAdminReset.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected admin vault reset to revoke ALL user sessions (401), got %d", afterAdminReset.StatusCode)
+	}
+
+	// 4. Suspend user + filter users by status + overview suspended_users count.
+	suspResp := doJSONReq(t, h, http.MethodPatch, "/api/admin/users/"+userID+"/status", map[string]string{"status": "suspended"}, csrf, cookies)
+	suspResp.Body.Close()
+	if suspResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on suspend, got %d", suspResp.StatusCode)
+	}
+	filtResp := doJSONReq(t, h, http.MethodGet, "/api/admin/users?filter=suspended", nil, nil, cookies)
+	var filtOut struct {
+		Total int64 `json:"total"`
+		Users []struct {
+			Email  string `json:"email"`
+			Status string `json:"status"`
+		} `json:"users"`
+	}
+	_ = json.NewDecoder(filtResp.Body).Decode(&filtOut)
+	filtResp.Body.Close()
+	if filtOut.Total != 1 || len(filtOut.Users) != 1 || filtOut.Users[0].Status != "suspended" {
+		t.Fatalf("unexpected suspended filter result: %+v", filtOut)
+	}
+
+	// 5. WAL Checkpoint & SQLite Backup download.
+	cpResp := doJSONReq(t, h, http.MethodPost, "/api/admin/maintenance/checkpoint", nil, csrf, cookies)
+	var cpOut map[string]any
+	_ = json.NewDecoder(cpResp.Body).Decode(&cpOut)
+	cpResp.Body.Close()
+	if cpResp.StatusCode != http.StatusOK || cpOut["ran_at"] == nil {
+		t.Fatalf("unexpected checkpoint response: %d %+v", cpResp.StatusCode, cpOut)
+	}
+
+	bkResp := doJSONReq(t, h, http.MethodGet, "/api/admin/maintenance/backup", nil, nil, cookies)
+	var bkBuf bytes.Buffer
+	_, _ = bkBuf.ReadFrom(bkResp.Body)
+	bkResp.Body.Close()
+	if bkResp.StatusCode != http.StatusOK || !bytes.HasPrefix(bkBuf.Bytes(), []byte("SQLite format 3\x00")) {
+		t.Fatalf("expected valid SQLite backup download, got status=%d len=%d", bkResp.StatusCode, bkBuf.Len())
+	}
+
+	// 6. Audit status filter.
+	auditOk := doJSONReq(t, h, http.MethodGet, "/api/admin/audit?status=ok&limit=50", nil, nil, cookies)
+	auditOk.Body.Close()
+	if auditOk.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on audit status filter, got %d", auditOk.StatusCode)
+	}
+
+	// 7. Persistent admin session revocation survives server restart!
+	logoutResp := doJSONReq(t, h, http.MethodPost, "/api/admin/logout", nil, csrf, cookies)
+	logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout failed: %d", logoutResp.StatusCode)
+	}
+	// Construct a brand-new Server instance pointing to the same SQLite store (simulating restart).
+	srvAfterRestart := httpapi.NewServer(cfg, st, authSvc, vaultSvc, nil)
+	resurrected := doJSONReq(t, srvAfterRestart.Handler(), http.MethodGet, "/api/admin/overview", nil, nil, cookies)
+	resurrected.Body.Close()
+	if resurrected.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked admin cookie MUST stay revoked after server restart, got %d", resurrected.StatusCode)
 	}
 }

@@ -25,9 +25,11 @@ import (
 var initMigrationSQL string
 
 const (
-	timeLayout               = time.RFC3339Nano
+	timeLayout               = "2006-01-02T15:04:05.000000000Z"
 	idempotencyTTL           = 24 * time.Hour
 	maxIdempotencyKeysPerUsr = 100
+	maxAuditLogRows          = 10000
+	maxRefreshGraceUses      = 3
 )
 
 // SQLiteStore implements store.Store backed by SQLite with WAL, secure_delete, and immediate write locks.
@@ -65,9 +67,15 @@ func Open(ctx context.Context, dsn string) (*SQLiteStore, error) {
 		`PRAGMA foreign_keys = ON;`,
 		`PRAGMA busy_timeout = 5000;`,
 		`PRAGMA secure_delete = ON;`,
+		`PRAGMA temp_store = MEMORY;`,
+		`PRAGMA cache_size = -8000;`,
 	}
 	if isFileBacked {
-		pragmas = append(pragmas, `PRAGMA journal_mode = WAL;`)
+		pragmas = append(pragmas,
+			`PRAGMA journal_mode = WAL;`,
+			`PRAGMA synchronous = NORMAL;`,
+			`PRAGMA journal_size_limit = 67108864;`,
+		)
 	}
 	for _, stmt := range pragmas {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -147,9 +155,9 @@ func enforceFilePermissions(filePath string) error {
 }
 
 func applyPragmasToDSN(dsn string, isFileBacked bool) string {
-	pragmas := "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)"
+	pragmas := "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 	if isFileBacked {
-		pragmas += "&_pragma=journal_mode(WAL)"
+		pragmas += "&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(67108864)"
 	}
 	if strings.Contains(dsn, "?") {
 		return dsn + "&" + pragmas
@@ -157,7 +165,7 @@ func applyPragmasToDSN(dsn string, isFileBacked bool) string {
 	return dsn + "?" + pragmas
 }
 
-// ensureSchemaUpgrades safely adds columns introduced during security hardening
+// ensureSchemaUpgrades safely adds columns, tables, and indexes introduced across releases
 // when opening pre-existing local SQLite databases.
 func ensureSchemaUpgrades(ctx context.Context, db *sql.DB) error {
 	upgrades := []struct {
@@ -170,6 +178,7 @@ func ensureSchemaUpgrades(ctx context.Context, db *sql.DB) error {
 		{"idempotency_keys", "request_sha256", `ALTER TABLE idempotency_keys ADD COLUMN request_sha256 TEXT NOT NULL DEFAULT ''`},
 		{"idempotency_keys", "expires_at", `ALTER TABLE idempotency_keys ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`},
 		{"users", "quota_bytes_override", `ALTER TABLE users ADD COLUMN quota_bytes_override INTEGER`},
+		{"users", "disabled_at", `ALTER TABLE users ADD COLUMN disabled_at TEXT`},
 	}
 
 	for _, u := range upgrades {
@@ -181,6 +190,33 @@ func ensureSchemaUpgrades(ctx context.Context, db *sql.DB) error {
 			if _, err := db.ExecContext(ctx, u.alter); err != nil {
 				return fmt.Errorf("alter %s add %s: %w", u.table, u.column, err)
 			}
+		}
+	}
+
+	ddlStatements := []string{
+		`CREATE TABLE IF NOT EXISTS admin_revoked_sessions (
+			sid TEXT PRIMARY KEY,
+			expires_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_admin_revoked_sessions_expires ON admin_revoked_sessions (expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_users_disabled_at ON users (disabled_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_blobs_updated_at ON vault_blobs (updated_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_blobs_slot_size ON vault_blobs (slot, byte_size)`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_blobs_user_summary ON vault_blobs (user_id, slot, revision, etag, byte_size, updated_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_snapshots_slot_size ON vault_snapshots (slot, byte_size)`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_snapshots_user_id_size ON vault_snapshots (user_id, id, byte_size)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id ON refresh_tokens (user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens (expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_revoked ON refresh_tokens (revoked_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_revoked ON sessions (revoked_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_otp_challenges_expires ON otp_challenges (expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id ON audit_logs (action, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_logs_status_id ON audit_logs (status, id DESC)`,
+	}
+	for _, stmt := range ddlStatements {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("apply schema upgrade DDL: %w", err)
 		}
 	}
 	return nil
@@ -217,7 +253,41 @@ func (s *SQLiteStore) Ping(ctx context.Context) error {
 }
 
 func (s *SQLiteStore) Close() error {
+	if s.db != nil {
+		_, _ = s.db.Exec(`PRAGMA optimize;`)
+	}
 	return s.db.Close()
+}
+
+// CheckpointWAL truncates the SQLite WAL file, updates query planner stats, and re-enforces 0600 permissions.
+func (s *SQLiteStore) CheckpointWAL(ctx context.Context) (domain.DBSizeStats, error) {
+	if s.filePath != "" {
+		if _, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			return domain.DBSizeStats{}, fmt.Errorf("wal checkpoint: %w", err)
+		}
+		if _, err := s.db.ExecContext(ctx, `PRAGMA optimize;`); err != nil {
+			return domain.DBSizeStats{}, fmt.Errorf("pragma optimize: %w", err)
+		}
+		if err := enforceFilePermissions(s.filePath); err != nil {
+			return domain.DBSizeStats{}, fmt.Errorf("enforce file permissions: %w", err)
+		}
+	}
+	return s.dbSizeStats(ctx), nil
+}
+
+// BackupToFile writes a transactionally consistent, compacted SQLite backup via VACUUM INTO with 0600 perms.
+func (s *SQLiteStore) BackupToFile(ctx context.Context, destPath string) error {
+	if strings.TrimSpace(destPath) == "" {
+		return errors.New("backup destination path must not be empty")
+	}
+	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, destPath); err != nil {
+		return fmt.Errorf("vacuum into backup: %w", err)
+	}
+	if err := os.Chmod(destPath, 0o600); err != nil {
+		_ = os.Remove(destPath)
+		return fmt.Errorf("chmod backup file: %w", err)
+	}
+	return nil
 }
 
 func formatTime(t time.Time) string {
@@ -225,11 +295,13 @@ func formatTime(t time.Time) string {
 }
 
 func parseTime(v string) (time.Time, error) {
-	t, err := time.Parse(timeLayout, v)
-	if err != nil {
-		return time.Parse(time.RFC3339, v)
+	if t, err := time.Parse(timeLayout, v); err == nil {
+		return t, nil
 	}
-	return t, nil
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, v)
 }
 
 func (s *SQLiteStore) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -380,6 +452,38 @@ func (s *SQLiteStore) VerifyAndConsumeOTP(ctx context.Context, email, purpose, e
 	return status, err
 }
 
+func scanUserRow(scanner interface{ Scan(...any) error }) (domain.User, error) {
+	var (
+		u           domain.User
+		quotaOvr    sql.NullInt64
+		disabledStr sql.NullString
+		createdStr  string
+		updatedStr  string
+	)
+	if err := scanner.Scan(&u.ID, &u.Email, &quotaOvr, &disabledStr, &createdStr, &updatedStr); err != nil {
+		return domain.User{}, err
+	}
+	if quotaOvr.Valid && quotaOvr.Int64 > 0 {
+		v := quotaOvr.Int64
+		u.QuotaBytesOverride = &v
+	}
+	if disabledStr.Valid && disabledStr.String != "" {
+		t, err := parseTime(disabledStr.String)
+		if err != nil {
+			return domain.User{}, err
+		}
+		u.DisabledAt = &t
+	}
+	var err error
+	if u.CreatedAt, err = parseTime(createdStr); err != nil {
+		return domain.User{}, err
+	}
+	if u.UpdatedAt, err = parseTime(updatedStr); err != nil {
+		return domain.User{}, err
+	}
+	return u, nil
+}
+
 func (s *SQLiteStore) UpsertUserByEmail(ctx context.Context, id, email string, now time.Time) (domain.User, error) {
 	var u domain.User
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
@@ -394,17 +498,11 @@ func (s *SQLiteStore) UpsertUserByEmail(ctx context.Context, id, email string, n
 			return fmt.Errorf("upsert user: %w", err)
 		}
 
-		var createdStr, updatedStr string
-		if err := tx.QueryRowContext(ctx,
-			`SELECT id, email, created_at, updated_at FROM users WHERE email = ?`, email,
-		).Scan(&u.ID, &u.Email, &createdStr, &updatedStr); err != nil {
+		u, err = scanUserRow(tx.QueryRowContext(ctx,
+			`SELECT id, email, quota_bytes_override, disabled_at, created_at, updated_at FROM users WHERE email = ?`, email,
+		))
+		if err != nil {
 			return fmt.Errorf("select user: %w", err)
-		}
-		if u.CreatedAt, err = parseTime(createdStr); err != nil {
-			return err
-		}
-		if u.UpdatedAt, err = parseTime(updatedStr); err != nil {
-			return err
 		}
 		return nil
 	})
@@ -412,34 +510,90 @@ func (s *SQLiteStore) UpsertUserByEmail(ctx context.Context, id, email string, n
 }
 
 func (s *SQLiteStore) GetUserByID(ctx context.Context, userID string) (domain.User, error) {
-	var (
-		u          domain.User
-		createdStr string
-		updatedStr string
-	)
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, email, created_at, updated_at FROM users WHERE id = ?`, userID,
-	).Scan(&u.ID, &u.Email, &createdStr, &updatedStr)
+	u, err := scanUserRow(s.db.QueryRowContext(ctx,
+		`SELECT id, email, quota_bytes_override, disabled_at, created_at, updated_at FROM users WHERE id = ?`, userID,
+	))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.User{}, store.ErrNotFound
 		}
 		return domain.User{}, err
 	}
-	if u.CreatedAt, err = parseTime(createdStr); err != nil {
-		return domain.User{}, err
-	}
-	if u.UpdatedAt, err = parseTime(updatedStr); err != nil {
+	return u, nil
+}
+
+func (s *SQLiteStore) GetUserByEmail(ctx context.Context, email string) (domain.User, error) {
+	u, err := scanUserRow(s.db.QueryRowContext(ctx,
+		`SELECT id, email, quota_bytes_override, disabled_at, created_at, updated_at FROM users WHERE email = ?`, email,
+	))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.User{}, store.ErrNotFound
+		}
 		return domain.User{}, err
 	}
 	return u, nil
+}
+
+func (s *SQLiteStore) CountUsers(ctx context.Context) (int64, error) {
+	var cnt int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&cnt); err != nil {
+		return 0, err
+	}
+	return cnt, nil
+}
+
+// SetUserSuspended suspends or re-enables a user account. Suspending atomically revokes
+// all active device sessions and refresh tokens for the user.
+func (s *SQLiteStore) SetUserSuspended(ctx context.Context, userID string, suspended bool, now time.Time) (*time.Time, error) {
+	var disabledAt *time.Time
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		nowUTC := now.UTC()
+		nowStr := formatTime(nowUTC)
+		var val any
+		if suspended {
+			val = nowStr
+			t := nowUTC
+			disabledAt = &t
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE users SET disabled_at = ?, updated_at = ? WHERE id = ?`,
+			val, nowStr, userID,
+		)
+		if err != nil {
+			return fmt.Errorf("update user suspension: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return store.ErrNotFound
+		}
+		if suspended {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
+				nowStr, userID,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE refresh_tokens SET revoked_at = ?, grace_until = NULL, grace_next_token_enc = '' WHERE user_id = ? AND (revoked_at IS NULL OR grace_next_token_enc != '')`,
+				nowStr, userID,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return disabledAt, err
 }
 
 // DeleteUserAccount atomically deletes the user (cascading sessions, refresh_tokens,
 // vault_meta, vault_blobs, vault_snapshots, usage_quotas, idempotency_keys) AND
 // deletes all otp_challenges rows associated with the user's email.
 func (s *SQLiteStore) DeleteUserAccount(ctx context.Context, userID, email string) error {
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	if err := s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM otp_challenges WHERE email = ?`, email); err != nil {
 			return fmt.Errorf("delete user otp challenges: %w", err)
 		}
@@ -447,7 +601,11 @@ func (s *SQLiteStore) DeleteUserAccount(ctx context.Context, userID, email strin
 			return fmt.Errorf("delete user: %w", err)
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	_, _ = s.CheckpointWAL(ctx)
+	return nil
 }
 
 func (s *SQLiteStore) CreateSessionWithRefresh(ctx context.Context, sess domain.Session, rt domain.RefreshTokenRecord, maxSessions int, now time.Time) error {
@@ -534,12 +692,13 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, p store.RotateRefr
 			sessRevokedStr    sql.NullString
 			sessExpiresStr    string
 			userEmail         string
+			userDisabledStr   sql.NullString
 		)
 
 		err := tx.QueryRowContext(ctx,
 			`SELECT rt.session_id, rt.family_id, rt.user_id, rt.expires_at,
 			        rt.rotated_at, rt.grace_until, rt.grace_next_token_enc, rt.grace_used_count, rt.revoked_at,
-			        s.created_at, s.revoked_at, s.expires_at, u.email
+			        s.created_at, s.revoked_at, s.expires_at, u.email, u.disabled_at
 			 FROM refresh_tokens rt
 			 JOIN sessions s ON s.id = rt.session_id
 			 JOIN users u ON u.id = rt.user_id
@@ -548,7 +707,7 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, p store.RotateRefr
 		).Scan(
 			&sessionID, &familyID, &userID, &expiresStr,
 			&rotatedStr, &graceUntilStr, &graceNextTokenEnc, &graceUsedCount, &tokenRevokedStr,
-			&sessCreatedStr, &sessRevokedStr, &sessExpiresStr, &userEmail,
+			&sessCreatedStr, &sessRevokedStr, &sessExpiresStr, &userEmail, &userDisabledStr,
 		)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -557,13 +716,14 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, p store.RotateRefr
 			return fmt.Errorf("lookup refresh token: %w", err)
 		}
 
+		if userDisabledStr.Valid && userDisabledStr.String != "" {
+			return domain.ErrAccountSuspended()
+		}
+
 		nowStr := formatTime(p.Now)
 
-		// Already revoked token or session -> check if this is replay of a rotated token.
+		// Already revoked token or session.
 		if tokenRevokedStr.Valid || sessRevokedStr.Valid {
-			if rotatedStr.Valid {
-				out.ReplayDetected = true
-			}
 			return domain.ErrUnauthorized("session or refresh token revoked")
 		}
 
@@ -605,25 +765,37 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, p store.RotateRefr
 			}
 		}
 
-		// Already rotated: allow at most 1 idempotent grace replay strictly within the grace window
+		// Already rotated: allow up to maxRefreshGraceUses (3) idempotent grace retries strictly
+		// within the grace window (handles 2-3 concurrent browser tabs refreshing simultaneously)
 		// and only if no subsequent rotation occurred; otherwise revoke the entire family!
 		if rotatedStr.Valid {
-			if graceUntilStr.Valid && graceNextTokenEnc != "" && graceUsedCount < 1 {
+			if graceUntilStr.Valid && graceNextTokenEnc != "" && graceUsedCount < maxRefreshGraceUses {
 				graceUntil, err := parseTime(graceUntilStr.String)
 				if err != nil {
 					return err
 				}
 				if !p.Now.After(graceUntil) {
-					// Consume the single allowed grace retry and scrub the encrypted token immediately.
-					if _, err := tx.ExecContext(ctx,
-						`UPDATE refresh_tokens
-						 SET grace_used_count = grace_used_count + 1,
-						     grace_until = NULL,
-						     grace_next_token_enc = ''
-						 WHERE token_hash = ?`,
-						p.TokenHash,
-					); err != nil {
-						return fmt.Errorf("consume refresh grace window: %w", err)
+					nextUsed := graceUsedCount + 1
+					if nextUsed >= maxRefreshGraceUses {
+						if _, err := tx.ExecContext(ctx,
+							`UPDATE refresh_tokens
+							 SET grace_used_count = ?,
+							     grace_until = NULL,
+							     grace_next_token_enc = ''
+							 WHERE token_hash = ?`,
+							nextUsed, p.TokenHash,
+						); err != nil {
+							return fmt.Errorf("consume final refresh grace window: %w", err)
+						}
+					} else {
+						if _, err := tx.ExecContext(ctx,
+							`UPDATE refresh_tokens
+							 SET grace_used_count = ?
+							 WHERE token_hash = ?`,
+							nextUsed, p.TokenHash,
+						); err != nil {
+							return fmt.Errorf("increment refresh grace window: %w", err)
+						}
 					}
 					out = store.RotateRefreshOutcome{
 						SessionID:         sessionID,
@@ -631,6 +803,7 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, p store.RotateRefr
 						UserEmail:         userEmail,
 						GraceHit:          true,
 						GraceNextTokenEnc: graceNextTokenEnc,
+						RefreshExpiresAt:  sessExp,
 					}
 					return nil
 				}
@@ -696,9 +869,10 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, p store.RotateRefr
 		}
 
 		out = store.RotateRefreshOutcome{
-			SessionID: sessionID,
-			UserID:    userID,
-			UserEmail: userEmail,
+			SessionID:        sessionID,
+			UserID:           userID,
+			UserEmail:        userEmail,
+			RefreshExpiresAt: newExp,
 		}
 		return nil
 	})
@@ -707,18 +881,25 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, p store.RotateRefr
 
 func (s *SQLiteStore) IsSessionActive(ctx context.Context, sessionID, userID string, now time.Time) (bool, error) {
 	var (
-		revokedStr sql.NullString
-		expiresStr string
+		revokedStr      sql.NullString
+		expiresStr      string
+		userDisabledStr sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT revoked_at, expires_at FROM sessions WHERE id = ? AND user_id = ?`,
+		`SELECT s.revoked_at, s.expires_at, u.disabled_at
+		 FROM sessions s
+		 JOIN users u ON u.id = s.user_id
+		 WHERE s.id = ? AND s.user_id = ?`,
 		sessionID, userID,
-	).Scan(&revokedStr, &expiresStr)
+	).Scan(&revokedStr, &expiresStr, &userDisabledStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
+	}
+	if userDisabledStr.Valid && userDisabledStr.String != "" {
+		return false, domain.ErrAccountSuspended()
 	}
 	if revokedStr.Valid {
 		return false, nil
@@ -781,6 +962,35 @@ func (s *SQLiteStore) RevokeSession(ctx context.Context, sessionID string, now t
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE refresh_tokens SET revoked_at = ?, grace_until = NULL, grace_next_token_enc = '' WHERE session_id = ? AND (revoked_at IS NULL OR grace_next_token_enc != '')`,
 			nowStr, sessionID,
+		); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *SQLiteStore) RevokeSessionForUser(ctx context.Context, userID, sessionID string, now time.Time) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT 1 FROM sessions WHERE id = ? AND user_id = ?`,
+			sessionID, userID,
+		).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			return err
+		}
+		nowStr := formatTime(now)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+			nowStr, sessionID, userID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE refresh_tokens SET revoked_at = ?, grace_until = NULL, grace_next_token_enc = '' WHERE session_id = ? AND user_id = ? AND (revoked_at IS NULL OR grace_next_token_enc != '')`,
+			nowStr, sessionID, userID,
 		); err != nil {
 			return err
 		}
@@ -1096,7 +1306,7 @@ func (s *SQLiteStore) ResetVault(ctx context.Context, userID, keepSessionID stri
 			return err
 		}
 
-		// Revoke all OTHER active sessions of this user so compromised devices lose access immediately.
+		// Revoke all other active sessions (or ALL sessions when keepSessionID == "" for admin reset).
 		if keepSessionID != "" {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id != ? AND revoked_at IS NULL`,
@@ -1110,10 +1320,26 @@ func (s *SQLiteStore) ResetVault(ctx context.Context, userID, keepSessionID stri
 			); err != nil {
 				return err
 			}
+		} else {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
+				nowStr, userID,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE refresh_tokens SET revoked_at = ?, grace_until = NULL, grace_next_token_enc = '' WHERE user_id = ? AND (revoked_at IS NULL OR grace_next_token_enc != '')`,
+				nowStr, userID,
+			); err != nil {
+				return err
+			}
 		}
 
 		return nil
 	})
+	if err == nil {
+		_, _ = s.CheckpointWAL(ctx)
+	}
 	return nextVV, err
 }
 
@@ -1305,7 +1531,7 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 				})
 			}
 			if priorSlotCount >= p.MaxSlotsPerUser {
-				return domain.ErrQuotaExceeded(priorActiveBytes+priorSnapBytes, effectiveMaxStorage, int64(len(p.RawPayload)))
+				return domain.ErrMaxSlotsReached(priorActiveBytes+priorSnapBytes, effectiveMaxStorage, int64(len(p.RawPayload)), p.MaxSlotsPerUser)
 			}
 			expectedRev = 1
 			statusCode = http.StatusCreated
@@ -1331,6 +1557,13 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 		nowStr := formatTime(p.Now)
 		incomingBytes := int64(len(p.RawPayload))
 		newETag := fmt.Sprintf(`"v%d-r%d"`, meta.VaultVersion, expectedRev)
+
+		// Fast pre-check: if active blobs alone would exceed effectiveMaxStorage even after
+		// pruning all archived snapshots, reject BEFORE writing to WAL or zero-filling snapshots.
+		projectedActiveBytes := priorActiveBytes - curBlob.ByteSize + incomingBytes
+		if projectedActiveBytes > effectiveMaxStorage {
+			return domain.ErrQuotaExceeded(priorActiveBytes+priorSnapBytes, effectiveMaxStorage, incomingBytes)
+		}
 
 		// 4. Archive old active blob to vault_snapshots if replacing.
 		maxArchivedPerSlot := p.MaxSnapshotsPerSlot - 1
@@ -1382,36 +1615,85 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 			return fmt.Errorf("trim per-slot snapshots: %w", err)
 		}
 
-		// 7. Recompute usage; if total > max_user_storage_bytes, auto-prune oldest snapshots across all slots before returning 507.
-		activeBytes, snapshotBytes, slotCount, snapshotCount, err := computeUsageTx(ctx, tx, p.UserID)
-		if err != nil {
-			return err
+		// 7. Recompute snapshot usage once via covering index and batch-prune oldest snapshots if over user quota.
+		activeBytes := projectedActiveBytes
+		slotCount := priorSlotCount
+		if !curExists {
+			slotCount++
 		}
 
-		for activeBytes+snapshotBytes > effectiveMaxStorage && snapshotCount > 0 {
-			var oldestID int64
-			err := tx.QueryRowContext(ctx,
-				`SELECT id FROM vault_snapshots WHERE user_id = ? ORDER BY id ASC LIMIT 1`,
-				p.UserID,
-			).Scan(&oldestID)
-			if err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
+		type snapEntry struct {
+			id       int64
+			byteSize int64
+		}
+		snapRows, err := tx.QueryContext(ctx,
+			`SELECT id, byte_size FROM vault_snapshots WHERE user_id = ? ORDER BY id ASC`,
+			p.UserID,
+		)
+		if err != nil {
+			return fmt.Errorf("list user snapshots for quota check: %w", err)
+		}
+		var (
+			snaps         []snapEntry
+			snapshotBytes int64
+		)
+		for snapRows.Next() {
+			var se snapEntry
+			if err := snapRows.Scan(&se.id, &se.byteSize); err != nil {
+				_ = snapRows.Close()
+				return err
+			}
+			snaps = append(snaps, se)
+			snapshotBytes += se.byteSize
+		}
+		if err := snapRows.Err(); err != nil {
+			_ = snapRows.Close()
+			return err
+		}
+		_ = snapRows.Close()
+
+		snapshotCount := len(snaps)
+		if activeBytes+snapshotBytes > effectiveMaxStorage && snapshotCount > 0 {
+			var toDelete []any
+			var placeholders []string
+			for _, se := range snaps {
+				if activeBytes+snapshotBytes <= effectiveMaxStorage {
 					break
 				}
-				return err
+				toDelete = append(toDelete, se.id)
+				placeholders = append(placeholders, "?")
+				snapshotBytes -= se.byteSize
+				snapshotCount--
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM vault_snapshots WHERE id = ?`, oldestID); err != nil {
-				return err
-			}
-			activeBytes, snapshotBytes, slotCount, snapshotCount, err = computeUsageTx(ctx, tx, p.UserID)
-			if err != nil {
-				return err
+			if len(toDelete) > 0 {
+				delSQL := fmt.Sprintf(`DELETE FROM vault_snapshots WHERE id IN (%s)`, strings.Join(placeholders, ","))
+				if _, err := tx.ExecContext(ctx, delSQL, toDelete...); err != nil {
+					return fmt.Errorf("batch prune user snapshots: %w", err)
+				}
 			}
 		}
 
 		// If active blobs alone still exceed max storage, rollback and return 507 QUOTA_EXCEEDED.
 		if activeBytes+snapshotBytes > effectiveMaxStorage {
 			return domain.ErrQuotaExceeded(priorActiveBytes+priorSnapBytes, effectiveMaxStorage, incomingBytes)
+		}
+
+		// Enforce optional global instance storage cap atomically on net storage growth.
+		if p.MaxTotalStorageBytes > 0 {
+			netDelta := (activeBytes + snapshotBytes) - (priorActiveBytes + priorSnapBytes)
+			if netDelta > 0 {
+				var globalBlobs, globalSnaps int64
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_size), 0) FROM vault_blobs`).Scan(&globalBlobs); err != nil {
+					return err
+				}
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_size), 0) FROM vault_snapshots`).Scan(&globalSnaps); err != nil {
+					return err
+				}
+				globalTotal := globalBlobs + globalSnaps
+				if globalTotal > p.MaxTotalStorageBytes {
+					return domain.ErrInstanceStorageFull(globalTotal-netDelta, p.MaxTotalStorageBytes, incomingBytes)
+				}
+			}
 		}
 
 		// 8. Persist updated usage_quotas.
@@ -1638,7 +1920,7 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (store.Pu
 		}
 		stats.GraceTokensScrubbed, _ = res.RowsAffected()
 
-		// 6. Purge audit_logs older than 30 days.
+		// 6. Purge audit_logs older than 30 days AND cap total rows at maxAuditLogRows (10,000).
 		cutoff30d := formatTime(now.Add(-30 * 24 * time.Hour))
 		res, err = tx.ExecContext(ctx,
 			`DELETE FROM audit_logs WHERE created_at <= ?`,
@@ -1647,9 +1929,70 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (store.Pu
 		if err != nil {
 			return fmt.Errorf("purge audit_logs: %w", err)
 		}
-		stats.AuditLogsDeleted, _ = res.RowsAffected()
+		deletedOldAudit, _ := res.RowsAffected()
+
+		res, err = tx.ExecContext(ctx,
+			`DELETE FROM audit_logs
+			 WHERE id < (
+				SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET ?
+			 )`,
+			maxAuditLogRows-1,
+		)
+		if err != nil {
+			return fmt.Errorf("cap audit_logs rows: %w", err)
+		}
+		deletedExcessAudit, _ := res.RowsAffected()
+		stats.AuditLogsDeleted = deletedOldAudit + deletedExcessAudit
+
+		// 7. Purge expired admin_revoked_sessions.
+		res, err = tx.ExecContext(ctx,
+			`DELETE FROM admin_revoked_sessions WHERE expires_at <= ?`,
+			nowStr,
+		)
+		if err != nil {
+			return fmt.Errorf("purge admin_revoked_sessions: %w", err)
+		}
+		stats.AdminRevokedDeleted, _ = res.RowsAffected()
 
 		return nil
 	})
+	if err == nil {
+		totalChanged := stats.OTPChallengesDeleted + stats.SessionsDeleted + stats.RefreshTokensDeleted +
+			stats.IdempotencyKeysDeleted + stats.GraceTokensScrubbed + stats.AuditLogsDeleted + stats.AdminRevokedDeleted
+		if totalChanged > 0 {
+			_, _ = s.CheckpointWAL(ctx)
+		}
+	}
 	return stats, err
+}
+
+func (s *SQLiteStore) RevokeAdminSession(ctx context.Context, sid string, expiresAt time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO admin_revoked_sessions (sid, expires_at) VALUES (?, ?)
+		 ON CONFLICT(sid) DO UPDATE SET expires_at = excluded.expires_at`,
+		sid, formatTime(expiresAt),
+	)
+	return err
+}
+
+func (s *SQLiteStore) IsAdminSessionRevoked(ctx context.Context, sid string, now time.Time) (bool, error) {
+	var expiresStr string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT expires_at FROM admin_revoked_sessions WHERE sid = ?`,
+		sid,
+	).Scan(&expiresStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	exp, err := parseTime(expiresStr)
+	if err != nil {
+		return true, nil
+	}
+	if !exp.After(now) {
+		return false, nil
+	}
+	return true, nil
 }
