@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 
 	"fluentread-cloud/internal/config"
 	"fluentread-cloud/internal/domain"
@@ -45,8 +45,8 @@ func Open(ctx context.Context, dsn string) (*SQLiteStore, error) {
 		}
 	}
 
-	fullDSN := applyPragmasToDSN(dsn)
-	db, err := sql.Open("sqlite3", fullDSN)
+	fullDSN := applyPragmasToDSN(dsn, isFileBacked)
+	db, err := sql.Open("sqlite", fullDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -61,9 +61,19 @@ func Open(ctx context.Context, dsn string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
-	if _, err := db.ExecContext(ctx, `PRAGMA secure_delete = ON;`); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("enable sqlite secure_delete: %w", err)
+	pragmas := []string{
+		`PRAGMA foreign_keys = ON;`,
+		`PRAGMA busy_timeout = 5000;`,
+		`PRAGMA secure_delete = ON;`,
+	}
+	if isFileBacked {
+		pragmas = append(pragmas, `PRAGMA journal_mode = WAL;`)
+	}
+	for _, stmt := range pragmas {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply sqlite pragma %q: %w", stmt, err)
+		}
 	}
 
 	if _, err := db.ExecContext(ctx, initMigrationSQL); err != nil {
@@ -136,8 +146,11 @@ func enforceFilePermissions(filePath string) error {
 	return nil
 }
 
-func applyPragmasToDSN(dsn string) string {
-	const pragmas = "_txlock=immediate&_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=1&_secure_delete=1"
+func applyPragmasToDSN(dsn string, isFileBacked bool) string {
+	pragmas := "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)"
+	if isFileBacked {
+		pragmas += "&_pragma=journal_mode(WAL)"
+	}
 	if strings.Contains(dsn, "?") {
 		return dsn + "&" + pragmas
 	}

@@ -49,8 +49,10 @@ jobs:
           APP_ENV: test
         run: go test -race -count=1 ./...
 
-      - name: Build single server binary (with embedded Web Console)
-        run: go build -o /tmp/fluentread-cloud ./cmd/server
+      - name: Build single static server binary (with embedded Web Console)
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags="-s -w" -o /tmp/fluentread-cloud ./cmd/server
 
   docker:
     name: Docker Multi-Stage Build Verification
