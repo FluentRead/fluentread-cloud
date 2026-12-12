@@ -78,37 +78,50 @@ func (s *Server) verifyAdminToken(candidate string) bool {
 }
 
 func (s *Server) isTrustedForwardedHTTPS(r *http.Request) bool {
-	if len(s.trustedProxies) == 0 {
+	if r == nil || len(s.trustedProxies) == 0 {
 		return false
 	}
 	remoteAddr, ok := parseIPFromRemoteAddr(r.RemoteAddr)
 	if !ok || !isTrustedIP(remoteAddr, s.trustedProxies) {
 		return false
 	}
-	xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if idx := strings.IndexByte(xfp, ','); idx >= 0 {
-		xfp = strings.TrimSpace(xfp[:idx])
+	for _, headerName := range []string{"X-Forwarded-Proto", "X-Forwarded-Scheme", "X-Scheme"} {
+		val := strings.TrimSpace(r.Header.Get(headerName))
+		if idx := strings.IndexByte(val, ','); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		}
+		if strings.EqualFold(val, "https") {
+			return true
+		}
 	}
-	return strings.EqualFold(xfp, "https")
+	return false
 }
 
-func (s *Server) isHTTPSRequest(r *http.Request) bool {
-	if r != nil && r.TLS != nil {
-		return true
+func (s *Server) matchesHTTPSPublicURLHost(r *http.Request) bool {
+	if r == nil || strings.TrimSpace(s.cfg.PublicURL) == "" {
+		return false
 	}
-	if r != nil && s.isTrustedForwardedHTTPS(r) {
-		return true
+	u, err := url.Parse(strings.TrimSpace(s.cfg.PublicURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return false
 	}
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfg.PublicURL)), "https://")
+	return strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
 }
 
 func (s *Server) requestWireScheme(r *http.Request) string {
 	if r != nil {
-		if r.TLS != nil || s.isTrustedForwardedHTTPS(r) || strings.EqualFold(r.URL.Scheme, "https") {
+		if r.TLS != nil || s.isTrustedForwardedHTTPS(r) || strings.EqualFold(r.URL.Scheme, "https") || s.matchesHTTPSPublicURLHost(r) {
 			return "https"
 		}
 	}
 	return "http"
+}
+
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if s.requestWireScheme(r) == "https" {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfg.PublicURL)), "https://")
 }
 
 func (s *Server) issueAdminCookieValue(now time.Time) (string, adminSessionPayload, error) {

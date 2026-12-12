@@ -533,3 +533,66 @@ func TestAdminV12SuspendResetVaultSingleSessionCheckpointBackupAndPersistentLogo
 		t.Fatalf("revoked admin cookie MUST stay revoked after server restart, got %d", resurrected.StatusCode)
 	}
 }
+
+func TestAdminCSRFReverseProxySchemes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := sqlite.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := config.DefaultForEnv(config.EnvTest)
+	cfg.AdminToken = "test-admin-proxy-token-secret-2026"
+	cfg.TrustedProxies = []string{"127.0.0.1/32"}
+	cfg.PublicURL = "https://cloud.example.com"
+
+	authSvc := service.NewAuthService(cfg, st, mailer.NewStubMailer())
+	vaultSvc := service.NewVaultService(cfg, st, authSvc)
+	h := httpapi.NewServer(cfg, st, authSvc, vaultSvc, nil).Handler()
+
+	// 1. Trusted proxy sending X-Scheme: https (e.g. Baota/Nginx) allows https Origin and sets Secure cookie.
+	req := httptest.NewRequest(http.MethodPost, "http://cloud.example.com/api/admin/login", strings.NewReader(`{"token":"test-admin-proxy-token-secret-2026"}`))
+	req.RemoteAddr = "127.0.0.1:43210"
+	req.Host = "cloud.example.com"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "FluentRead-Admin")
+	req.Header.Set("X-Scheme", "https")
+	req.Header.Set("Origin", "https://cloud.example.com")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for trusted X-Scheme: https, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if setCookie := rr.Header().Get("Set-Cookie"); !strings.Contains(setCookie, "Secure") || !strings.Contains(setCookie, "Path=/api/admin") {
+		t.Fatalf("expected Secure Path=/api/admin cookie, got %q", setCookie)
+	}
+
+	// 2. Downgrade attack (http Origin on https site) must be rejected with 403.
+	req2 := httptest.NewRequest(http.MethodPost, "http://cloud.example.com/api/admin/login", strings.NewReader(`{"token":"test-admin-proxy-token-secret-2026"}`))
+	req2.RemoteAddr = "127.0.0.1:43211"
+	req2.Host = "cloud.example.com"
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("X-Requested-With", "FluentRead-Admin")
+	req2.Header.Set("X-Scheme", "https")
+	req2.Header.Set("Origin", "http://cloud.example.com")
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for http Origin on https endpoint, got %d", rr2.Code)
+	}
+
+	// 3. Local loopback Host (not matching PUBLIC_URL) stays http wire scheme for CSRF Origin check.
+	req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/api/admin/login", strings.NewReader(`{"token":"test-admin-proxy-token-secret-2026"}`))
+	req3.RemoteAddr = "127.0.0.1:43212"
+	req3.Host = "127.0.0.1:8787"
+	req3.Header.Set("Content-Type", "application/json")
+	req3.Header.Set("X-Requested-With", "FluentRead-Admin")
+	req3.Header.Set("Origin", "http://127.0.0.1:8787")
+	rr3 := httptest.NewRecorder()
+	h.ServeHTTP(rr3, req3)
+	if rr3.Code != http.StatusOK {
+		t.Fatalf("expected 200 for local loopback http Origin, got %d: %s", rr3.Code, rr3.Body.String())
+	}
+}
