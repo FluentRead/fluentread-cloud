@@ -100,8 +100,8 @@ func DefaultForEnv(env string) Config {
 		RegistrationMode:     RegistrationOpen,
 		MaxUsers:             0,
 		MaxTotalStorageBytes: 0,
-		MaxUserStorageBytes:  1 * 1024 * 1024,     // 1 MiB
-		MaxPayloadBytes:      1 * 1024 * 1024,     // 1 MiB
+		MaxUserStorageBytes:  500 * 1024,          // 500 KiB (512,000 B)
+		MaxPayloadBytes:      500 * 1024,          // 500 KiB (512,000 B)
 		MaxSnapshotsPerSlot:  5,                   // 1 active + 4 archived
 		MaxSlotsPerUser:      4,                   // settings, vocabulary, corrections, materials
 		MaxSessionsPerUser:   10,                  // max active device sessions

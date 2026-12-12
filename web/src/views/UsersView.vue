@@ -728,6 +728,14 @@ onUnmounted(() => {
             </div>
             <div class="flex flex-wrap gap-1.5">
               <button
+                type="button"
+                :disabled="savingQuota"
+                class="fr-btn-secondary h-7 rounded-lg px-2.5 text-xs font-medium disabled:opacity-40"
+                @click="quotaMbInput = '0.49'; saveQuota(500 * 1024)"
+              >
+                500 KB
+              </button>
+              <button
                 v-for="mb in [1, 2, 5, 10]"
                 :key="mb"
                 type="button"

@@ -66,8 +66,8 @@ Default quota is **1 MiB per user** and can be customized globally here or overr
 |---|---|---|---|
 | `MAX_USERS` | `--max-users` | `0` (unlimited) | Optional global cap on total registered users (`503 REGISTRATION_LIMIT_REACHED`). |
 | `MAX_TOTAL_STORAGE_BYTES` | `--max-total-storage-bytes` | `0` (unlimited) | Optional global cap on total ciphertext bytes across all users (`507 INSTANCE_STORAGE_FULL`). |
-| `MAX_USER_STORAGE_BYTES` | `--max-user-bytes` | `1048576` (1 MiB) | Default active + snapshot byte cap per user. |
-| `MAX_PAYLOAD_BYTES` | `--max-payload-bytes` | `1048576` (1 MiB) | Maximum encrypted envelope size per slot upload (`413` on overflow). |
+| `MAX_USER_STORAGE_BYTES` | `--max-user-bytes` | `512000` (500 KB) | Default active + snapshot byte cap per user. |
+| `MAX_PAYLOAD_BYTES` | `--max-payload-bytes` | `512000` (500 KB) | Maximum encrypted envelope size per slot upload (`413` on overflow). |
 | `MAX_SNAPSHOTS_PER_SLOT` | `--max-snapshots` | `5` | 1 active blob + 4 archived snapshots per slot. |
 | `MAX_SLOTS_PER_USER` | `--max-slots` | `4` | Fixed allowlist (`settings`, `vocabulary`, `corrections`, `materials`). |
 | `MAX_SESSIONS_PER_USER` | `--max-sessions` | `10` | Max concurrent device sessions (oldest evicted on overflow; 90d hard cap). |

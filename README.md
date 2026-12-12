@@ -30,7 +30,7 @@ English | [简体中文](README_ZH.md)
 - **True Zero-Knowledge E2EE** — Passphrases and keys never leave the FluentRead browser extension (`PBKDF2-SHA256` 600k → `AES-256-GCM` wrapped VMK → per-upload `HKDF-SHA256` subkeys). Neither the server nor the Admin Console can read your settings, API keys, or wordbooks.
 - **Single Binary, Zero External Dependencies** — Built with pure Go 1.23 `net/http` (`CGO_ENABLED=0`), embedded SQLite (`WAL`, `secure_delete=1`, `0600` perms), and an embedded Vue 3 + Tailwind CSS Web Console compiled straight into one static binary or hardened non-root Docker container.
 - **Built-in Status Portal & Optional Admin Console** — Share `/` so users can copy your endpoint in one click; optionally set `ADMIN_TOKEN` to unlock `/admin` for user lifecycle controls (suspend/unsuspend, per-user quotas, single-session revoke, admin vault reset), SQLite WAL checkpoint & one-click `VACUUM INTO` backups, manual GC, audit logs, and live mailer testing.
-- **Production Abuse & Access Control Built In** — Passwordless email OTP, step-up OTP for destructive actions, registration policies (`open` / `allowlist` / `closed`), global user & storage caps, rotating refresh tokens with reuse detection, `1 MiB` default per-user quota with smart snapshot auto-pruning, and automatic background garbage collection.
+- **Production Abuse & Access Control Built In** — Passwordless email OTP, step-up OTP for destructive actions, registration policies (`open` / `allowlist` / `closed`), global user & storage caps, rotating refresh tokens with reuse detection, `500 KB` default per-user quota with smart snapshot auto-pruning, and automatic background garbage collection.
 
 ---
 

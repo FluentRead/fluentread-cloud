@@ -24,8 +24,8 @@ func TestLoadDefaultsPerEnv(t *testing.T) {
 	if devCfg.OTPEmailCooldown != 60*time.Second || devCfg.OTPEmailMaxPerHour != 5 || len(devCfg.TrustedProxies) != 0 {
 		t.Fatalf("unexpected dev security defaults: %+v", devCfg)
 	}
-	if devCfg.MaxUserStorageBytes != 1048576 || devCfg.MaxPayloadBytes != 1048576 {
-		t.Fatalf("expected dev 1 MiB quota defaults (1048576), got max_user=%d max_payload=%d", devCfg.MaxUserStorageBytes, devCfg.MaxPayloadBytes)
+	if devCfg.MaxUserStorageBytes != 512000 || devCfg.MaxPayloadBytes != 512000 {
+		t.Fatalf("expected dev 500 KB quota defaults (512000), got max_user=%d max_payload=%d", devCfg.MaxUserStorageBytes, devCfg.MaxPayloadBytes)
 	}
 
 	testCfg, err := Load(nil, envMap(map[string]string{"APP_ENV": "test"}))
@@ -35,8 +35,8 @@ func TestLoadDefaultsPerEnv(t *testing.T) {
 	if testCfg.Env != EnvTest || testCfg.HTTPAddr != "127.0.0.1:0" || testCfg.MailerMode != "stub" || testCfg.RateLimitAuthIPRPM != 1000 || testCfg.RateLimitSyncUserRPM != 1000 {
 		t.Fatalf("unexpected test defaults: %+v", testCfg)
 	}
-	if testCfg.MaxUserStorageBytes != 1048576 || testCfg.MaxPayloadBytes != 1048576 {
-		t.Fatalf("expected test 1 MiB quota defaults (1048576), got max_user=%d max_payload=%d", testCfg.MaxUserStorageBytes, testCfg.MaxPayloadBytes)
+	if testCfg.MaxUserStorageBytes != 512000 || testCfg.MaxPayloadBytes != 512000 {
+		t.Fatalf("expected test 500 KB quota defaults (512000), got max_user=%d max_payload=%d", testCfg.MaxUserStorageBytes, testCfg.MaxPayloadBytes)
 	}
 }
 
@@ -273,8 +273,8 @@ func TestProdValidationFailFast(t *testing.T) {
 	if okCfg.HTTPAddr != ":8080" || okCfg.RateLimitSyncUserRPM != 12 {
 		t.Fatalf("unexpected prod defaults: %+v", okCfg)
 	}
-	if okCfg.MaxUserStorageBytes != 1048576 || okCfg.MaxPayloadBytes != 1048576 {
-		t.Fatalf("expected prod 1 MiB quota defaults (1048576), got max_user=%d max_payload=%d", okCfg.MaxUserStorageBytes, okCfg.MaxPayloadBytes)
+	if okCfg.MaxUserStorageBytes != 512000 || okCfg.MaxPayloadBytes != 512000 {
+		t.Fatalf("expected prod 500 KB quota defaults (512000), got max_user=%d max_payload=%d", okCfg.MaxUserStorageBytes, okCfg.MaxPayloadBytes)
 	}
 
 	// Valid prod config with SMTP should pass.

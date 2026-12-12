@@ -514,8 +514,8 @@ func TestVaultResetRequiresStepUpOTPRevokesOtherSessionsAndAlerts(t *testing.T) 
 	if err := json.Unmarshal(body, &quota); err != nil {
 		t.Fatalf("decode quota: %v", err)
 	}
-	if quota.MaxStorageBytes != 1048576 || quota.MaxPayloadBytes != 1048576 {
-		t.Fatalf("expected default 1 MiB quota limits (1048576/1048576), got %+v", quota)
+	if quota.MaxStorageBytes != 512000 || quota.MaxPayloadBytes != 512000 {
+		t.Fatalf("expected default 500 KB quota limits (512000/512000), got %+v", quota)
 	}
 
 	// Verify security alert email was triggered!
