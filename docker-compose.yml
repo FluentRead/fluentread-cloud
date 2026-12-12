@@ -1,0 +1,67 @@
+# Copy .env.example to .env (chmod 600 .env) and fill in the required secrets
+# before starting: docker compose up -d --build
+services:
+  fluentread-cloud:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fluentread-cloud:latest
+    container_name: fluentread-cloud
+    restart: unless-stopped
+    # Bind to loopback by default; terminate TLS with Caddy, Nginx, or Traefik in front.
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      APP_ENV: prod
+      HTTP_ADDR: ":8080"
+      DB_DSN: "/data/fluentread-cloud.db"
+
+      # REQUIRED: Generate strong 32+ byte random secrets, e.g. `openssl rand -hex 32`
+      # Secrets are read ONLY from environment variables (never CLI flags).
+      JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET (>=32 bytes)}"
+      OTP_PEPPER: "${OTP_PEPPER:?Set OTP_PEPPER (>=32 bytes)}"
+
+      # REQUIRED in prod: exact allowed origins (no '*' or 'http://' allowed).
+      # Pin your Chrome/Edge/Firefox extension ID(s) or HTTPS origin(s), comma-separated.
+      CORS_ORIGINS: "${CORS_ORIGINS:?Set CORS_ORIGINS (e.g. chrome-extension://<id>)}"
+
+      # Reverse-proxy CIDR allowlist so X-Forwarded-For is trusted ONLY from your proxy.
+      # Leave empty if not behind a reverse proxy.
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1/32,::1/128}"
+
+      # Mailer configuration: "smtp" (recommended for self-hosting) or "resend"
+      MAILER_MODE: "${MAILER_MODE:-smtp}"
+      MAILER_FROM: "${MAILER_FROM:-FluentRead Cloud <noreply@example.com>}"
+
+      # Standard SMTP (supports STARTTLS on port 587 and implicit TLS on port 465)
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+
+      # Alternative: Resend HTTP API (set MAILER_MODE=resend)
+      MAILER_API_KEY: "${MAILER_API_KEY:-}"
+
+      # Optional quota & rate-limit tuning (defaults: 1 MiB user quota & max payload)
+      MAX_USER_STORAGE_BYTES: "${MAX_USER_STORAGE_BYTES:-1048576}"
+      MAX_PAYLOAD_BYTES: "${MAX_PAYLOAD_BYTES:-1048576}"
+      MAX_SNAPSHOTS_PER_SLOT: "${MAX_SNAPSHOTS_PER_SLOT:-5}"
+      MAX_SLOTS_PER_USER: "${MAX_SLOTS_PER_USER:-4}"
+      MAX_SESSIONS_PER_USER: "${MAX_SESSIONS_PER_USER:-10}"
+      RATE_LIMIT_AUTH_IP_RPM: "${RATE_LIMIT_AUTH_IP_RPM:-10}"
+      RATE_LIMIT_SYNC_USER_RPM: "${RATE_LIMIT_SYNC_USER_RPM:-12}"
+      RATE_LIMIT_OTP_VERIFY_EMAIL_RPM: "${RATE_LIMIT_OTP_VERIFY_EMAIL_RPM:-10}"
+      OTP_EMAIL_COOLDOWN_SEC: "${OTP_EMAIL_COOLDOWN_SEC:-60}"
+      OTP_EMAIL_MAX_PER_HOUR: "${OTP_EMAIL_MAX_PER_HOUR:-5}"
+    volumes:
+      - fluentread_cloud_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  fluentread_cloud_data:

@@ -1,0 +1,17 @@
+# Build outputs
+bin/
+coverage.out
+
+# Runtime data & SQLite files
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+
+# OS artifacts
+.DS_Store
