@@ -9,9 +9,6 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_users_disabled_at
-    ON users (disabled_at);
-
 CREATE TABLE IF NOT EXISTS otp_challenges (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL,
