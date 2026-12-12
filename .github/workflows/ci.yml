@@ -13,13 +13,27 @@ permissions:
 
 jobs:
   test:
-    name: Go Vet, Race Tests & Build
+    name: Web Build, Go Vet, Race Tests & Binary
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Typecheck and build embedded Web Console
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
 
       - name: Set up Go 1.23
         uses: actions/setup-go@v5
@@ -35,11 +49,11 @@ jobs:
           APP_ENV: test
         run: go test -race -count=1 ./...
 
-      - name: Build server binary
+      - name: Build single server binary (with embedded Web Console)
         run: go build -o /tmp/fluentread-cloud ./cmd/server
 
   docker:
-    name: Docker Build Verification
+    name: Docker Multi-Stage Build Verification
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

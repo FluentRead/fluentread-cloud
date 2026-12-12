@@ -35,10 +35,11 @@ func IsAllowedSlot(slot string) bool {
 }
 
 type User struct {
-	ID        string    `json:"id"`
-	Email     string    `json:"email"`
-	CreatedAt time.Time `json:"-"`
-	UpdatedAt time.Time `json:"-"`
+	ID                 string    `json:"id"`
+	Email              string    `json:"email"`
+	QuotaBytesOverride *int64    `json:"-"`
+	CreatedAt          time.Time `json:"-"`
+	UpdatedAt          time.Time `json:"-"`
 }
 
 type OTPChallenge struct {
@@ -204,4 +205,107 @@ type IdempotencyRecord struct {
 	RequestSHA256 string
 	ResponseJSON  []byte
 	ExpiresAt     time.Time
+}
+
+// --- Admin Console & Audit Domain Types (Zero-Knowledge Metadata Only) ---
+
+type AuditLogEntry struct {
+	ID        int64  `json:"id"`
+	CreatedAt string `json:"created_at"`
+	Actor     string `json:"actor"`
+	Action    string `json:"action"`
+	Target    string `json:"target"`
+	Status    string `json:"status"`
+	Detail    string `json:"detail"`
+}
+
+type AdminTopConsumer struct {
+	UserID       string `json:"user_id"`
+	Email        string `json:"email"`
+	TotalBytes   int64  `json:"total_bytes"`
+	QuotaBytes   int64  `json:"quota_bytes"`
+	SlotCount    int    `json:"slot_count"`
+	SnapshotCnt  int    `json:"snapshot_count"`
+	VaultVersion int    `json:"vault_version"`
+}
+
+type AdminOverviewStats struct {
+	TotalUsers        int64              `json:"total_users"`
+	InitializedVaults int64              `json:"initialized_vaults"`
+	ActiveSessions    int64              `json:"active_sessions"`
+	TotalActiveBytes  int64              `json:"total_active_bytes"`
+	TotalSnapBytes    int64              `json:"total_snapshot_bytes"`
+	TotalStorageBytes int64              `json:"total_storage_bytes"`
+	TotalSlots        int64              `json:"total_slots"`
+	TotalSnapshots    int64              `json:"total_snapshots"`
+	SyncsLast24h      int64              `json:"syncs_last_24h"`
+	DBFileBytes       int64              `json:"db_file_bytes"`
+	TopConsumers      []AdminTopConsumer `json:"top_consumers"`
+}
+
+type AdminUserSummary struct {
+	ID                 string  `json:"id"`
+	Email              string  `json:"email"`
+	CreatedAt          string  `json:"created_at"`
+	UpdatedAt          string  `json:"updated_at"`
+	VaultInitialized   bool    `json:"vault_initialized"`
+	VaultVersion       int     `json:"vault_version"`
+	ActiveBytes        int64   `json:"active_bytes"`
+	SnapshotBytes      int64   `json:"snapshot_bytes"`
+	TotalBytes         int64   `json:"total_bytes"`
+	EffectiveQuota     int64   `json:"effective_quota_bytes"`
+	CustomQuotaBytes   *int64  `json:"custom_quota_bytes"`
+	SlotCount          int     `json:"slot_count"`
+	SnapshotCount      int     `json:"snapshot_count"`
+	ActiveSessions     int     `json:"active_sessions"`
+	LastSyncAt         *string `json:"last_sync_at"`
+}
+
+type AdminSnapshotMeta struct {
+	ID           int64  `json:"id"`
+	Slot         string `json:"slot"`
+	VaultVersion int    `json:"vault_version"`
+	Revision     int    `json:"revision"`
+	ETag         string `json:"etag"`
+	ByteSize     int64  `json:"byte_size"`
+	SHA256Prefix string `json:"sha256_prefix"`
+	CreatedAt    string `json:"created_at"`
+}
+
+type AdminUserDetail struct {
+	User           AdminUserSummary    `json:"user"`
+	VaultID        string              `json:"vault_id"`
+	KeyWrapVersion int                 `json:"key_wrap_version"`
+	KDFAlg         string              `json:"kdf_alg"`
+	KDFIterations  int                 `json:"kdf_iterations"`
+	Slots          []SlotSummary       `json:"slots"`
+	Snapshots      []AdminSnapshotMeta `json:"snapshots"`
+	Sessions       []SessionInfo       `json:"sessions"`
+}
+
+type AdminSlotStorageBreakdown struct {
+	Slot          string `json:"slot"`
+	ActiveCount   int64  `json:"active_count"`
+	ActiveBytes   int64  `json:"active_bytes"`
+	SnapshotCount int64  `json:"snapshot_count"`
+	SnapshotBytes int64  `json:"snapshot_bytes"`
+}
+
+type AdminReclaimableCounts struct {
+	ExpiredOTPs            int64 `json:"expired_otps"`
+	ExpiredSessions        int64 `json:"expired_sessions"`
+	ExpiredRefreshTokens   int64 `json:"expired_refresh_tokens"`
+	ExpiredIdempotencyKeys int64 `json:"expired_idempotency_keys"`
+	OldAuditLogs           int64 `json:"old_audit_logs"`
+}
+
+type AdminStorageStats struct {
+	DBFileBytes       int64                       `json:"db_file_bytes"`
+	TotalActiveBytes  int64                       `json:"total_active_bytes"`
+	TotalSnapBytes    int64                       `json:"total_snapshot_bytes"`
+	TotalStorageBytes int64                       `json:"total_storage_bytes"`
+	TotalSlots        int64                       `json:"total_slots"`
+	TotalSnapshots    int64                       `json:"total_snapshots"`
+	BySlot            []AdminSlotStorageBreakdown `json:"by_slot"`
+	Reclaimable       AdminReclaimableCounts      `json:"reclaimable"`
 }

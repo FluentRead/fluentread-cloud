@@ -3,6 +3,7 @@
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
+    quota_bytes_override INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -138,3 +139,19 @@ CREATE INDEX IF NOT EXISTS idx_idempotency_keys_user_created
 
 CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires
     ON idempotency_keys (expires_at);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created
+    ON audit_logs (created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action
+    ON audit_logs (action, created_at DESC);

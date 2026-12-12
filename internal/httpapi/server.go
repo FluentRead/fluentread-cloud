@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -14,17 +15,22 @@ import (
 
 // Server wires HTTP routes, middleware, rate limiters, and domain services.
 type Server struct {
-	cfg             config.Config
-	store           store.Store
-	auth            *service.AuthService
-	vault           *service.VaultService
-	logger          *slog.Logger
-	trustedProxies  []netip.Prefix
-	authIPLimiter   *service.KeyedRateLimiter
-	apiIPLimiter    *service.KeyedRateLimiter
-	readyzIPLimiter *service.KeyedRateLimiter
-	syncUserLimiter *service.KeyedRateLimiter
-	handler         http.Handler
+	cfg                config.Config
+	store              store.Store
+	auth               *service.AuthService
+	vault              *service.VaultService
+	logger             *slog.Logger
+	startedAt          time.Time
+	trustedProxies     []netip.Prefix
+	authIPLimiter      *service.KeyedRateLimiter
+	apiIPLimiter       *service.KeyedRateLimiter
+	readyzIPLimiter    *service.KeyedRateLimiter
+	syncUserLimiter    *service.KeyedRateLimiter
+	adminLoginLimiter  *service.KeyedRateLimiter
+	adminMailerLimiter *service.KeyedRateLimiter
+	adminRevoked       *adminRevocationStore
+	webDistFS          fs.FS
+	handler            http.Handler
 }
 
 func NewServer(cfg config.Config, st store.Store, authSvc *service.AuthService, vaultSvc *service.VaultService, logger *slog.Logger) *Server {
@@ -39,6 +45,9 @@ func NewServer(cfg config.Config, st store.Store, authSvc *service.AuthService, 
 		apiIPBurst = 30
 	}
 	readyzRPM := 60
+	adminLoginRPM := 5
+	adminLoginBurst := 5
+	adminMailerRPM := 3
 	if cfg.Env == config.EnvTest {
 		if apiIPRPM < 10000 {
 			apiIPRPM = 10000
@@ -47,19 +56,27 @@ func NewServer(cfg config.Config, st store.Store, authSvc *service.AuthService, 
 			apiIPBurst = 1000
 		}
 		readyzRPM = 1000
+		adminLoginRPM = 1000
+		adminLoginBurst = 1000
+		adminMailerRPM = 1000
 	}
 
 	s := &Server{
-		cfg:             cfg,
-		store:           st,
-		auth:            authSvc,
-		vault:           vaultSvc,
-		logger:          logger,
-		trustedProxies:  trusted,
-		authIPLimiter:   service.NewKeyedRateLimiter(cfg.RateLimitAuthIPRPM, 0, 10000, 15*time.Minute),
-		apiIPLimiter:    service.NewKeyedRateLimiter(apiIPRPM, apiIPBurst, 10000, 15*time.Minute),
-		readyzIPLimiter: service.NewKeyedRateLimiter(readyzRPM, 0, 10000, 5*time.Minute),
-		syncUserLimiter: service.NewKeyedRateLimiter(cfg.RateLimitSyncUserRPM, 0, 10000, 15*time.Minute),
+		cfg:                cfg,
+		store:              st,
+		auth:               authSvc,
+		vault:              vaultSvc,
+		logger:             logger,
+		startedAt:          time.Now().UTC(),
+		trustedProxies:     trusted,
+		authIPLimiter:      service.NewKeyedRateLimiter(cfg.RateLimitAuthIPRPM, 0, 10000, 15*time.Minute),
+		apiIPLimiter:       service.NewKeyedRateLimiter(apiIPRPM, apiIPBurst, 10000, 15*time.Minute),
+		readyzIPLimiter:    service.NewKeyedRateLimiter(readyzRPM, 0, 10000, 5*time.Minute),
+		syncUserLimiter:    service.NewKeyedRateLimiter(cfg.RateLimitSyncUserRPM, 0, 10000, 15*time.Minute),
+		adminLoginLimiter:  service.NewKeyedRateLimiter(adminLoginRPM, adminLoginBurst, 2000, 15*time.Minute),
+		adminMailerLimiter: service.NewKeyedRateLimiter(adminMailerRPM, 3, 500, 15*time.Minute),
+		adminRevoked:       newAdminRevocationStore(),
+		webDistFS:          resolveWebDistFS(),
 	}
 
 	mux := http.NewServeMux()
@@ -86,6 +103,28 @@ func NewServer(cfg config.Config, st store.Store, authSvc *service.AuthService, 
 	mux.HandleFunc("PUT /v1/vault/slots/{slot}", s.withBearerAuth(s.handlePutSlot, true))
 	mux.HandleFunc("DELETE /v1/vault/slots/{slot}", s.withBearerAuth(s.handleDeleteSlot, true))
 	mux.HandleFunc("GET /v1/vault/quota", s.withBearerAuth(s.handleGetQuota, true))
+
+	// Public portal info
+	mux.HandleFunc("GET /api/public/info", s.withReadyzIPRateLimit(s.handlePublicInfo))
+
+	// Admin console endpoints (disabled unless ADMIN_TOKEN env var is set)
+	mux.HandleFunc("GET /api/admin/session", s.handleAdminSession)
+	mux.HandleFunc("POST /api/admin/login", s.handleAdminLogin)
+	mux.HandleFunc("POST /api/admin/logout", s.handleAdminLogout)
+	mux.HandleFunc("GET /api/admin/overview", s.withAdminAuth(s.handleAdminOverview, false))
+	mux.HandleFunc("GET /api/admin/users", s.withAdminAuth(s.handleAdminListUsers, false))
+	mux.HandleFunc("GET /api/admin/users/{id}", s.withAdminAuth(s.handleAdminGetUser, false))
+	mux.HandleFunc("PATCH /api/admin/users/{id}/quota", s.withAdminAuth(s.handleAdminUpdateUserQuota, true))
+	mux.HandleFunc("POST /api/admin/users/{id}/revoke-sessions", s.withAdminAuth(s.handleAdminRevokeUserSessions, true))
+	mux.HandleFunc("DELETE /api/admin/users/{id}", s.withAdminAuth(s.handleAdminDeleteUser, true))
+	mux.HandleFunc("GET /api/admin/storage", s.withAdminAuth(s.handleAdminStorage, false))
+	mux.HandleFunc("POST /api/admin/maintenance/gc", s.withAdminAuth(s.handleAdminRunGC, true))
+	mux.HandleFunc("GET /api/admin/audit", s.withAdminAuth(s.handleAdminAuditLogs, false))
+	mux.HandleFunc("GET /api/admin/config", s.withAdminAuth(s.handleAdminConfig, false))
+	mux.HandleFunc("POST /api/admin/mailer/test", s.withAdminAuth(s.handleAdminMailerTest, true))
+
+	// Built-in Web Console SPA (and JSON 404 for unknown /api/* or /v1/* paths)
+	mux.HandleFunc("/", s.handleWebUI)
 
 	// Outer middleware chain: Recovery -> RequestID -> AccessLog -> SecurityHeaders -> CORS -> ServeMux
 	s.handler = s.recoveryMiddleware(

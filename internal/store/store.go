@@ -23,11 +23,12 @@ const (
 
 // PurgeStats records how many rows were cleaned up by a GC janitor pass.
 type PurgeStats struct {
-	OTPChallengesDeleted   int64
-	SessionsDeleted        int64
-	RefreshTokensDeleted   int64
-	IdempotencyKeysDeleted int64
-	GraceTokensScrubbed    int64
+	OTPChallengesDeleted   int64 `json:"otp_challenges_deleted"`
+	SessionsDeleted        int64 `json:"sessions_deleted"`
+	RefreshTokensDeleted   int64 `json:"refresh_tokens_deleted"`
+	IdempotencyKeysDeleted int64 `json:"idempotency_keys_deleted"`
+	GraceTokensScrubbed    int64 `json:"grace_tokens_scrubbed"`
+	AuditLogsDeleted       int64 `json:"audit_logs_deleted"`
 }
 
 // PutSlotParams holds validated inputs for an atomic slot write transaction.
@@ -130,4 +131,13 @@ type Store interface {
 
 	// Hygiene / GC
 	PurgeExpired(ctx context.Context, now time.Time) (PurgeStats, error)
+
+	// Admin & Audit (Zero-Knowledge metadata & operational controls only)
+	RecordAuditLog(ctx context.Context, entry domain.AuditLogEntry) error
+	ListAuditLogs(ctx context.Context, action string, limit, offset int) ([]domain.AuditLogEntry, int64, error)
+	GetAdminOverview(ctx context.Context, now time.Time, defaultQuota int64) (domain.AdminOverviewStats, error)
+	ListAdminUsers(ctx context.Context, query string, limit, offset int, now time.Time, defaultQuota int64) ([]domain.AdminUserSummary, int64, error)
+	GetAdminUserDetail(ctx context.Context, userID string, now time.Time, defaultQuota int64) (domain.AdminUserDetail, error)
+	SetUserQuotaOverride(ctx context.Context, userID string, quotaBytes *int64, now time.Time) error
+	GetAdminStorageStats(ctx context.Context, now time.Time) (domain.AdminStorageStats, error)
 }

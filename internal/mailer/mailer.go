@@ -71,6 +71,8 @@ func securityAlertSubject(event string) string {
 	switch event {
 	case "vault_reset":
 		return "FluentRead Cloud security alert: Vault reset"
+	case "mailer_test":
+		return "FluentRead Cloud — Test email delivery"
 	default:
 		return "FluentRead Cloud security alert"
 	}

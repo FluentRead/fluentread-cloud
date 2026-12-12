@@ -92,9 +92,10 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		if strings.HasPrefix(r.URL.Path, "/v1/") {
+		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/api/admin/") {
 			h.Set("Cache-Control", "no-store")
 			h.Set("Pragma", "no-cache")
+			h.Set("X-Frame-Options", "DENY")
 		}
 		if s.cfg.Env == config.EnvProd {
 			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")

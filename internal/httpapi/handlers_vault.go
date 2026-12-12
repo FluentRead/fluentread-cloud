@@ -68,6 +68,7 @@ func (s *Server) handleResetVault(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	s.recordAudit(r, "user", "vault_reset", principal.UserID, "ok", "vault reset via step-up otp")
 	writeJSON(w, http.StatusOK, map[string]int{
 		"next_vault_version": nextVV,
 	})

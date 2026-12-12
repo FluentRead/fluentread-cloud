@@ -25,11 +25,16 @@ const (
 type Config struct {
 	Env string
 
+	Version   string
+	SiteName  string
+	PublicURL string
+
 	HTTPAddr string
 	DBDSN    string
 
-	JWTSecret string
-	OTPPepper string
+	JWTSecret  string
+	OTPPepper  string
+	AdminToken string
 
 	MailerMode   string // console | stub | resend | smtp
 	MailerAPIKey string
@@ -58,10 +63,14 @@ type Config struct {
 	RefreshTokenTTL    time.Duration
 	SessionMaxLifetime time.Duration
 	RefreshGraceWindow time.Duration
-	OTPTTL             time.Duration
-	OTPMaxAttempts     int
-	JanitorInterval    time.Duration
+	OTPTTL          time.Duration
+	OTPMaxAttempts  int
+	AdminSessionTTL time.Duration
+	JanitorInterval time.Duration
 }
+
+// AppVersion can be overridden at build time via -ldflags "-X fluentread-cloud/internal/config.AppVersion=v1.x.y".
+var AppVersion = "1.1.0"
 
 // DefaultForEnv returns environment-appropriate defaults for dev, test, or prod.
 func DefaultForEnv(env string) Config {
@@ -72,6 +81,8 @@ func DefaultForEnv(env string) Config {
 
 	cfg := Config{
 		Env:                 e,
+		Version:             AppVersion,
+		SiteName:            "FluentRead Cloud",
 		MailerFrom:          "FluentRead Cloud <noreply@fluentread.app>",
 		MaxUserStorageBytes: 1 * 1024 * 1024,     // 1 MiB
 		MaxPayloadBytes:     1 * 1024 * 1024,     // 1 MiB
@@ -84,6 +95,7 @@ func DefaultForEnv(env string) Config {
 		RefreshGraceWindow:  15 * time.Second,
 		OTPTTL:              10 * time.Minute, // 600s
 		OTPMaxAttempts:      5,
+		AdminSessionTTL:     8 * time.Hour,
 	}
 
 	switch e {
@@ -199,6 +211,12 @@ func peekEnvFlag(args []string) (string, bool) {
 }
 
 func applyEnv(cfg *Config, getenv func(string) (string, bool)) error {
+	if v, ok := getenv("SITE_NAME"); ok && strings.TrimSpace(v) != "" {
+		cfg.SiteName = strings.TrimSpace(v)
+	}
+	if v, ok := getenv("PUBLIC_URL"); ok && strings.TrimSpace(v) != "" {
+		cfg.PublicURL = strings.TrimRight(strings.TrimSpace(v), "/")
+	}
 	if v, ok := getenv("HTTP_ADDR"); ok && strings.TrimSpace(v) != "" {
 		cfg.HTTPAddr = strings.TrimSpace(v)
 	}
@@ -210,6 +228,9 @@ func applyEnv(cfg *Config, getenv func(string) (string, bool)) error {
 	}
 	if v, ok := getenv("OTP_PEPPER"); ok && v != "" {
 		cfg.OTPPepper = v
+	}
+	if v, ok := getenv("ADMIN_TOKEN"); ok && strings.TrimSpace(v) != "" {
+		cfg.AdminToken = strings.TrimSpace(v)
 	}
 	if v, ok := getenv("MAILER_MODE"); ok && strings.TrimSpace(v) != "" {
 		cfg.MailerMode = strings.ToLower(strings.TrimSpace(v))
@@ -321,6 +342,8 @@ func applyFlags(cfg *Config, args []string) error {
 
 	var (
 		envFlag            = fs.String("env", cfg.Env, "runtime environment (dev|test|prod)")
+		siteNameFlag       = fs.String("site-name", cfg.SiteName, "display name shown on the built-in web portal")
+		publicURLFlag      = fs.String("public-url", cfg.PublicURL, "optional public HTTPS URL displayed on the status portal")
 		addrFlag           = fs.String("addr", cfg.HTTPAddr, "HTTP listen address")
 		dbDSNFlag          = fs.String("db-dsn", cfg.DBDSN, "SQLite database DSN")
 		mailerFlag         = fs.String("mailer", cfg.MailerMode, "mailer mode (console|stub|resend|smtp)")
@@ -350,6 +373,10 @@ func applyFlags(cfg *Config, args []string) error {
 		switch f.Name {
 		case "env":
 			cfg.Env = strings.ToLower(strings.TrimSpace(*envFlag))
+		case "site-name":
+			cfg.SiteName = strings.TrimSpace(*siteNameFlag)
+		case "public-url":
+			cfg.PublicURL = strings.TrimRight(strings.TrimSpace(*publicURLFlag), "/")
 		case "addr":
 			cfg.HTTPAddr = strings.TrimSpace(*addrFlag)
 		case "db-dsn":
@@ -501,6 +528,21 @@ func (c Config) Validate() error {
 	}
 	if c.OTPEmailMaxPerHour <= 0 {
 		errs = append(errs, "OTP_EMAIL_MAX_PER_HOUR must be > 0")
+	}
+
+	if len(c.SiteName) > 64 {
+		errs = append(errs, "SITE_NAME must be <= 64 characters")
+	}
+	if c.PublicURL != "" {
+		u, err := url.Parse(c.PublicURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			errs = append(errs, fmt.Sprintf("PUBLIC_URL must be a valid http:// or https:// URL (got %q)", c.PublicURL))
+		} else if c.Env == EnvProd && u.Scheme != "https" {
+			errs = append(errs, "PUBLIC_URL must use https:// in prod")
+		}
+	}
+	if c.Env == EnvProd && c.AdminToken != "" && len(c.AdminToken) < 24 {
+		errs = append(errs, "ADMIN_TOKEN must be at least 24 characters in prod when enabled")
 	}
 
 	if c.Env == EnvProd {

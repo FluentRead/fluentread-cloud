@@ -1,0 +1,134 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background-color: var(--fr-canvas);
+    color: var(--fr-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button:not(:disabled),
+  a[href],
+  select {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: none;
+    box-shadow: var(--fr-focus-ring);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.fr-no-transition,
+.fr-no-transition * {
+  transition: none !important;
+}
+
+.fr-divide > :not(:last-child) {
+  border-bottom: 1px solid var(--fr-line);
+}
+
+.fr-card {
+  background-color: var(--fr-surface);
+  border: 1px solid var(--fr-line);
+  border-radius: 16px;
+  box-shadow: var(--fr-shadow-xs);
+}
+
+.fr-card-soft {
+  background-color: var(--fr-surface-soft);
+  border: 1px solid var(--fr-line);
+  border-radius: 12px;
+}
+
+.fr-btn-primary {
+  background: var(--fr-brand-gradient);
+  color: var(--fr-on-brand);
+  box-shadow: var(--fr-shadow-brand);
+  transition: background-color 160ms var(--fr-ease), box-shadow 160ms var(--fr-ease), opacity 160ms var(--fr-ease);
+}
+
+.fr-btn-primary:hover:not(:disabled) {
+  background: var(--fr-brand-gradient-hover);
+}
+
+.fr-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.fr-btn-secondary {
+  background-color: var(--fr-surface);
+  color: var(--fr-ink);
+  border: 1px solid var(--fr-line);
+  transition: background-color 160ms var(--fr-ease), border-color 160ms var(--fr-ease);
+}
+
+.fr-btn-secondary:hover:not(:disabled) {
+  background-color: var(--fr-surface-hover);
+  border-color: var(--fr-line-strong);
+}
+
+.fr-btn-danger {
+  background-color: var(--fr-danger-soft);
+  color: var(--fr-danger);
+  border: 1px solid color-mix(in srgb, var(--fr-danger) 28%, transparent);
+  transition: background-color 160ms var(--fr-ease), border-color 160ms var(--fr-ease);
+}
+
+.fr-btn-danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--fr-danger) 18%, transparent);
+}
+
+.fr-input {
+  background-color: var(--fr-surface);
+  color: var(--fr-ink);
+  border: 1px solid var(--fr-line);
+  border-radius: 10px;
+  transition: border-color 160ms var(--fr-ease), box-shadow 160ms var(--fr-ease);
+}
+
+.fr-input:focus {
+  outline: none;
+  border-color: var(--fr-brand);
+  box-shadow: var(--fr-focus-ring);
+}
+
+.fr-input::placeholder {
+  color: var(--fr-muted);
+  opacity: 0.72;
+}
+
+/* Subtle flow pulse for Zero-Knowledge pipeline */
+@keyframes zk-pulse {
+  0%, 100% { opacity: 0.4; transform: translateX(0); }
+  50% { opacity: 1; transform: translateX(2px); }
+}
+
+.zk-arrow-pulse {
+  animation: zk-pulse 2.4s var(--fr-ease) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zk-arrow-pulse {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

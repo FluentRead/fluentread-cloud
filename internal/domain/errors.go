@@ -11,8 +11,11 @@ const (
 	ErrCodeInvalidEmail        = "INVALID_EMAIL"
 	ErrCodeInvalidSlot         = "INVALID_SLOT"
 	ErrCodeInvalidEnvelope     = "INVALID_ENVELOPE"
-	ErrCodeUnauthorized        = "UNAUTHORIZED"
-	ErrCodeInvalidOTP          = "INVALID_OTP"
+	ErrCodeUnauthorized         = "UNAUTHORIZED"
+	ErrCodeForbidden            = "FORBIDDEN"
+	ErrCodeNotFound             = "NOT_FOUND"
+	ErrCodeAdminDisabled        = "ADMIN_DISABLED"
+	ErrCodeInvalidOTP           = "INVALID_OTP"
 	ErrCodeOTPMaxAttempts      = "OTP_MAX_ATTEMPTS"
 	ErrCodeRefreshTokenReuse   = "REFRESH_TOKEN_REUSE"
 	ErrCodeVaultNotInitialized = "VAULT_NOT_INITIALIZED"
@@ -69,6 +72,18 @@ func ErrInvalidEnvelope(msg string, details map[string]any) *APIError {
 
 func ErrUnauthorized(msg string) *APIError {
 	return NewAPIError(http.StatusUnauthorized, ErrCodeUnauthorized, msg, nil)
+}
+
+func ErrForbidden(msg string) *APIError {
+	return NewAPIError(http.StatusForbidden, ErrCodeForbidden, msg, nil)
+}
+
+func ErrNotFound(msg string) *APIError {
+	return NewAPIError(http.StatusNotFound, ErrCodeNotFound, msg, nil)
+}
+
+func ErrAdminDisabled() *APIError {
+	return NewAPIError(http.StatusServiceUnavailable, ErrCodeAdminDisabled, "admin console is disabled; set ADMIN_TOKEN environment variable to enable", nil)
 }
 
 func ErrInvalidOTP(msg string) *APIError {

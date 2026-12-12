@@ -32,7 +32,8 @@ const (
 
 // SQLiteStore implements store.Store backed by SQLite with WAL, secure_delete, and immediate write locks.
 type SQLiteStore struct {
-	db *sql.DB
+	db       *sql.DB
+	filePath string
 }
 
 // Open opens and migrates the SQLite database with production-safe pragmas and 0600 file permissions.
@@ -82,7 +83,7 @@ func Open(ctx context.Context, dsn string) (*SQLiteStore, error) {
 		}
 	}
 
-	return &SQLiteStore{db: db}, nil
+	return &SQLiteStore{db: db, filePath: filePath}, nil
 }
 
 func extractSQLiteFilePath(dsn string) (string, bool) {
@@ -155,6 +156,7 @@ func ensureSchemaUpgrades(ctx context.Context, db *sql.DB) error {
 		{"refresh_tokens", "grace_used_count", `ALTER TABLE refresh_tokens ADD COLUMN grace_used_count INTEGER NOT NULL DEFAULT 0`},
 		{"idempotency_keys", "request_sha256", `ALTER TABLE idempotency_keys ADD COLUMN request_sha256 TEXT NOT NULL DEFAULT ''`},
 		{"idempotency_keys", "expires_at", `ALTER TABLE idempotency_keys ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`},
+		{"users", "quota_bytes_override", `ALTER TABLE users ADD COLUMN quota_bytes_override INTEGER`},
 	}
 
 	for _, u := range upgrades {
@@ -1234,7 +1236,15 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 			})
 		}
 
-		// Snapshot prior usage before applying changes so 507 details report accurate used_bytes.
+		// Snapshot prior usage and resolve effective per-user quota before applying changes.
+		effectiveMaxStorage := p.MaxUserStorageBytes
+		var quotaOverride sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT quota_bytes_override FROM users WHERE id = ?`, p.UserID).Scan(&quotaOverride); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if quotaOverride.Valid && quotaOverride.Int64 > 0 {
+			effectiveMaxStorage = quotaOverride.Int64
+		}
 		priorActiveBytes, priorSnapBytes, priorSlotCount, _, err := computeUsageTx(ctx, tx, p.UserID)
 		if err != nil {
 			return err
@@ -1282,7 +1292,7 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 				})
 			}
 			if priorSlotCount >= p.MaxSlotsPerUser {
-				return domain.ErrQuotaExceeded(priorActiveBytes+priorSnapBytes, p.MaxUserStorageBytes, int64(len(p.RawPayload)))
+				return domain.ErrQuotaExceeded(priorActiveBytes+priorSnapBytes, effectiveMaxStorage, int64(len(p.RawPayload)))
 			}
 			expectedRev = 1
 			statusCode = http.StatusCreated
@@ -1365,7 +1375,7 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 			return err
 		}
 
-		for activeBytes+snapshotBytes > p.MaxUserStorageBytes && snapshotCount > 0 {
+		for activeBytes+snapshotBytes > effectiveMaxStorage && snapshotCount > 0 {
 			var oldestID int64
 			err := tx.QueryRowContext(ctx,
 				`SELECT id FROM vault_snapshots WHERE user_id = ? ORDER BY id ASC LIMIT 1`,
@@ -1387,8 +1397,8 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 		}
 
 		// If active blobs alone still exceed max storage, rollback and return 507 QUOTA_EXCEEDED.
-		if activeBytes+snapshotBytes > p.MaxUserStorageBytes {
-			return domain.ErrQuotaExceeded(priorActiveBytes+priorSnapBytes, p.MaxUserStorageBytes, incomingBytes)
+		if activeBytes+snapshotBytes > effectiveMaxStorage {
+			return domain.ErrQuotaExceeded(priorActiveBytes+priorSnapBytes, effectiveMaxStorage, incomingBytes)
 		}
 
 		// 8. Persist updated usage_quotas.
@@ -1407,7 +1417,7 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 				ActiveBytes:         activeBytes,
 				SnapshotBytes:       snapshotBytes,
 				TotalBytes:          activeBytes + snapshotBytes,
-				MaxStorageBytes:     p.MaxUserStorageBytes,
+				MaxStorageBytes:     effectiveMaxStorage,
 				MaxPayloadBytes:     p.MaxPayloadBytes,
 				SlotCount:           slotCount,
 				MaxSlots:            p.MaxSlotsPerUser,
@@ -1510,6 +1520,15 @@ func (s *SQLiteStore) DeleteSlot(ctx context.Context, userID, slot, ifMatch stri
 }
 
 func (s *SQLiteStore) GetQuota(ctx context.Context, userID string, maxStorageBytes, maxPayloadBytes int64, maxSlots, maxSnapshots int) (domain.QuotaStatus, error) {
+	effectiveMax := maxStorageBytes
+	var quotaOverride sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT quota_bytes_override FROM users WHERE id = ?`, userID).Scan(&quotaOverride); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return domain.QuotaStatus{}, err
+	}
+	if quotaOverride.Valid && quotaOverride.Int64 > 0 {
+		effectiveMax = quotaOverride.Int64
+	}
+
 	var (
 		activeBytes   int64
 		snapshotBytes int64
@@ -1528,7 +1547,7 @@ func (s *SQLiteStore) GetQuota(ctx context.Context, userID string, maxStorageByt
 		ActiveBytes:         activeBytes,
 		SnapshotBytes:       snapshotBytes,
 		TotalBytes:          activeBytes + snapshotBytes,
-		MaxStorageBytes:     maxStorageBytes,
+		MaxStorageBytes:     effectiveMax,
 		MaxPayloadBytes:     maxPayloadBytes,
 		SlotCount:           slotCount,
 		MaxSlots:            maxSlots,
@@ -1605,6 +1624,17 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (store.Pu
 			return fmt.Errorf("scrub expired grace tokens: %w", err)
 		}
 		stats.GraceTokensScrubbed, _ = res.RowsAffected()
+
+		// 6. Purge audit_logs older than 30 days.
+		cutoff30d := formatTime(now.Add(-30 * 24 * time.Hour))
+		res, err = tx.ExecContext(ctx,
+			`DELETE FROM audit_logs WHERE created_at <= ?`,
+			cutoff30d,
+		)
+		if err != nil {
+			return fmt.Errorf("purge audit_logs: %w", err)
+		}
+		stats.AuditLogsDeleted, _ = res.RowsAffected()
 
 		return nil
 	})

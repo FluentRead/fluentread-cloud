@@ -1,0 +1,81 @@
+/* FluentRead Cloud — Luminous Editorial Precision Design Tokens
+ * Aligned with FluentRead extension (src/ui/styles/tokens.css) */
+:root {
+  --fr-brand: #ef4776;
+  --fr-brand-action: #eb3a70;
+  --fr-brand-action-hover: #dc2d63;
+  --fr-brand-gradient: linear-gradient(135deg, #f45686, #e53268);
+  --fr-brand-gradient-hover: linear-gradient(135deg, #eb4677, #d6265c);
+  --fr-brand-strong: #d4235a;
+  --fr-brand-soft: #fff0f5;
+  --fr-brand-soft-strong: #ffe2ec;
+  --fr-brand-on-soft: #b81d4e;
+  --fr-on-brand: #ffffff;
+  --fr-brand-border: color-mix(in srgb, var(--fr-brand) 30%, var(--fr-line));
+
+  --fr-canvas: #f6f7fa;
+  --fr-surface: #ffffff;
+  --fr-surface-soft: #f7f8fb;
+  --fr-surface-hover: #eff1f6;
+  --fr-ink: #172033;
+  --fr-muted: #5d6678;
+  --fr-line: #e7eaf1;
+  --fr-line-strong: #d2d7e2;
+
+  --fr-success: #147e5c;
+  --fr-success-dot: #10b981;
+  --fr-success-soft: #ecfdf5;
+  --fr-warning: #b45309;
+  --fr-warning-soft: #fffbeb;
+  --fr-danger: #dc2626;
+  --fr-danger-soft: #fef2f2;
+  --fr-info: #2563eb;
+  --fr-info-soft: #eff6ff;
+
+  --fr-shadow-xs: 0 1px 3px rgba(23, 32, 51, 0.04);
+  --fr-shadow-md: 0 8px 24px rgba(22, 27, 38, 0.08), 0 1px 3px rgba(22, 27, 38, 0.04);
+  --fr-shadow-lg: 0 20px 48px rgba(22, 27, 38, 0.16), 0 2px 8px rgba(22, 27, 38, 0.06);
+  --fr-shadow-brand: 0 4px 12px rgba(233, 50, 103, 0.22);
+  --fr-focus-ring: 0 0 0 3px color-mix(in srgb, var(--fr-brand) 20%, transparent);
+
+  --fr-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  color-scheme: light;
+}
+
+:root.dark {
+  --fr-brand: #f46590;
+  --fr-brand-action: #e6376b;
+  --fr-brand-action-hover: #ef4778;
+  --fr-brand-gradient: linear-gradient(135deg, #f35484, #df2e63);
+  --fr-brand-gradient-hover: linear-gradient(135deg, #f66591, #e83b6e);
+  --fr-brand-strong: #ff85ab;
+  --fr-brand-soft: rgba(244, 101, 144, 0.14);
+  --fr-brand-soft-strong: rgba(244, 101, 144, 0.24);
+  --fr-brand-on-soft: #ffb3cc;
+  --fr-brand-border: color-mix(in srgb, var(--fr-brand) 36%, var(--fr-line));
+
+  --fr-canvas: #14171c;
+  --fr-surface: #1c2028;
+  --fr-surface-soft: #232833;
+  --fr-surface-hover: #2b313e;
+  --fr-ink: #f1f3f7;
+  --fr-muted: #9aa5b8;
+  --fr-line: #2c3340;
+  --fr-line-strong: #3f4859;
+
+  --fr-success: #34d399;
+  --fr-success-dot: #10b981;
+  --fr-success-soft: rgba(16, 185, 129, 0.14);
+  --fr-warning: #fbbf24;
+  --fr-warning-soft: rgba(245, 158, 11, 0.14);
+  --fr-danger: #f87171;
+  --fr-danger-soft: rgba(239, 68, 68, 0.15);
+  --fr-info: #60a5fa;
+  --fr-info-soft: rgba(59, 130, 246, 0.14);
+
+  --fr-shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.26);
+  --fr-shadow-md: 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.18);
+  --fr-shadow-lg: 0 24px 54px rgba(0, 0, 0, 0.52), 0 4px 12px rgba(0, 0, 0, 0.28);
+  --fr-shadow-brand: 0 4px 14px rgba(239, 71, 118, 0.28);
+  color-scheme: dark;
+}

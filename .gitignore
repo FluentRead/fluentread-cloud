@@ -1,17 +1,21 @@
-# Build outputs
+# Binaries & local SQLite databases
 bin/
-coverage.out
-
-# Runtime data & SQLite files
 data/
 *.db
 *.db-wal
 *.db-shm
 
-# Local secrets & environment files
+# Environment secrets
 .env
 .env.*
 !.env.example
 
-# OS artifacts
+# Web Console dependencies & build output (keep .gitkeep for go:embed)
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+
+# OS & editor junk
 .DS_Store
+.idea/
+.vscode/
