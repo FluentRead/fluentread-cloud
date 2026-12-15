@@ -1,6 +1,8 @@
 # HTTP API Reference
 
-All `/v1/*` and `/api/admin/*` responses include `Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and `X-Request-Id` (plus `Strict-Transport-Security` in `prod`).
+> Full interactive documentation is available on the [FluentRead Cloud Official Docs](https://fluentread.github.io/fluentread-cloud/en/reference/api) ([中文文档](https://fluentread.github.io/fluentread-cloud/reference/api)).
+
+All `/v1/*` and `/api/admin/*` responses include `Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Permissions-Policy`, `X-Permitted-Cross-Domain-Policies`, and `X-Request-Id` (plus `Strict-Transport-Security` in `prod`).
 
 ---
 
@@ -10,7 +12,8 @@ All `/v1/*` and `/api/admin/*` responses include `Cache-Control: no-store`, `Pra
 |---|---|---|---|
 | `GET` | `/healthz` | None | Liveness probe (`200 {"status":"ok","env":"..."}`) |
 | `GET` | `/readyz` | None | SQLite readiness probe (IP rate-limited) |
-| `GET` | `/api/public/info` | None | Non-sensitive instance status, version, limits, `admin_enabled`, `show_admin_link`, and `registration_mode` |
+| `GET` | `/api/public/info` | None | Non-sensitive instance status, version, `uptime_sec`, limits, `admin_enabled`, `show_admin_link`, `registration_mode`, optional `docs_url` and `homepage_url` |
+| `GET` | `/api/status` | None | Compatible alias for `/api/public/info` |
 
 ---
 
@@ -55,19 +58,22 @@ Allowed `{slot}` names: `settings`, `vocabulary`, `corrections`, `materials`.
 | `GET` | `/api/admin/session` | Optional Cookie | Returns `{ admin_enabled, authenticated, expires_at }` |
 | `POST` | `/api/admin/login` | Token + CSRF | Verifies `ADMIN_TOKEN` (constant-time, rate-limited) and sets session cookie |
 | `POST` | `/api/admin/logout` | Cookie + CSRF | Revokes current admin session and clears cookie (`204`) |
-| `GET` | `/api/admin/overview` | Admin Cookie | KPI metrics (`suspended_users`, SQLite main/WAL/freelist bytes, global caps), top consumers, runtime & security posture |
-| `GET` | `/api/admin/users` | Admin Cookie | Searchable, filterable, paginated user metadata (`?q=&filter=active\|suspended\|near_quota\|uninit&page=&limit=`) |
-| `GET` | `/api/admin/users/{id}` | Admin Cookie | Single user vault/KDF/slot/snapshot/session metadata (zero plaintext) |
+| `GET` | `/api/admin/overview` | Admin Cookie | KPI metrics (`active_users_24h/7d/30d`, `suspended_users`, SQLite page/WAL/freelist stats, `table_row_counts`), `top_consumers`, runtime & security posture, plus `analytics` (`?days=7\|14\|30`) |
+| `GET` | `/api/admin/analytics` | Admin Cookie | Standalone `analytics` payload (`trends`, `quota_buckets`, `audit_summary_window`) for `?days=7\|14\|30` |
+| `GET` | `/api/admin/users` | Admin Cookie | Searchable, filterable, sortable, paginated user metadata (`?q=&filter=active\|suspended\|near_quota\|uninit&sort=storage_desc\|storage_asc\|last_active_desc\|created_desc\|snapshots_desc&page=&limit=`) |
+| `GET` | `/api/admin/users/{id}` | Admin Cookie | Single user vault/KDF/slot/snapshot/session metadata + `recent_audit` (latest 20 events; zero plaintext) |
 | `PATCH` | `/api/admin/users/{id}/quota` | Admin Cookie + CSRF | Set per-user `quota_bytes` override (`64 KiB..1 GiB`) or explicit `null` for default |
 | `PATCH` | `/api/admin/users/{id}/status` | Admin Cookie + CSRF | Suspend or re-enable a user (`{"status": "active" \| "suspended"}`; suspending revokes all sessions) |
 | `POST` | `/api/admin/users/{id}/revoke-sessions` | Admin Cookie + CSRF | Immediately revoke all active sessions for the user |
 | `DELETE` | `/api/admin/users/{id}/sessions/{sessionId}` | Admin Cookie + CSRF | Revoke a single device session for the user (`204`) |
 | `POST` | `/api/admin/users/{id}/reset-vault` | Admin Cookie + CSRF | Wipe user's encrypted vault and revoke all sessions (`{"confirm_email": "<email>"}`) while preserving account & quota |
 | `DELETE` | `/api/admin/users/{id}` | Admin Cookie + CSRF | Permanently delete user and purge all ciphertext & metadata (`204`) |
-| `GET` | `/api/admin/storage` | Admin Cookie | Per-slot ciphertext distribution, SQLite main/WAL/freelist breakdown, reclaimable GC counts |
-| `POST` | `/api/admin/maintenance/gc` | Admin Cookie + CSRF | Trigger immediate garbage collection and return reclaimed row counts |
-| `POST` | `/api/admin/maintenance/checkpoint` | Admin Cookie + CSRF | Run `PRAGMA wal_checkpoint(TRUNCATE)` + `PRAGMA optimize` and return updated DB byte sizes |
+| `GET` | `/api/admin/storage` | Admin Cookie | Per-slot ciphertext distribution, SQLite internals, `table_row_counts`, reclaimable GC counts/bytes, and `maintenance` timestamps |
+| `GET` | `/api/admin/maintenance/gc/preview` | Admin Cookie | Dry-run GC preview returning reclaimable row counts and estimated bytes |
+| `POST` | `/api/admin/maintenance/gc` | Admin Cookie + CSRF | Trigger GC (supports `?dry_run=true` preview; alias `POST /api/admin/gc`) and return before/after DB sizes & reclaimed rows |
+| `POST` | `/api/admin/maintenance/checkpoint` | Admin Cookie + CSRF | Run `PRAGMA wal_checkpoint(TRUNCATE)` + `PRAGMA optimize` and return before/after sizes & `reclaimed_wal_bytes` |
 | `GET` | `/api/admin/maintenance/backup` | Admin Cookie | Stream a transactionally consistent `VACUUM INTO` SQLite `.db` backup download (audited) |
-| `GET` | `/api/admin/audit` | Admin Cookie | Paginated privacy-masked security & admin audit log (`?action=&status=&page=&limit=`) |
-| `GET` | `/api/admin/config` | Admin Cookie | Read-only sanitized runtime config (secrets strictly boolean status only) |
-| `POST` | `/api/admin/mailer/test` | Admin Cookie + CSRF | Send a live test email via configured SMTP/Resend mailer (rate-limited) |
+| `GET` | `/api/admin/audit` | Admin Cookie | Searchable, paginated privacy-masked audit log (`?q=&actor_type=&action=&status=&from=&to=&page=&limit=`) with `summary` |
+| `GET` | `/api/admin/audit/export` | Admin Cookie | Export filtered audit logs (`?format=csv\|json&limit=5000` + audit filter params; CSV formula-injection safe) |
+| `GET` | `/api/admin/config` | Admin Cookie | Read-only sanitized runtime config (secrets strictly boolean status only) + 10-point security `checklist` |
+| `POST` | `/api/admin/mailer/test` | Admin Cookie + CSRF | Send a live test email via configured SMTP/Resend mailer with `latency_ms` & non-secret `diagnostics` |

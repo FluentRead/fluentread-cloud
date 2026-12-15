@@ -19,6 +19,8 @@ Copy [`.env.example`](../.env.example) for a ready-to-edit template.
 | `SITE_NAME` | `--site-name` | `FluentRead Cloud` | Instance display name shown on the Status Portal (`<= 64` chars). |
 | `PUBLIC_URL` | `--public-url` | *(auto-detected)* | Public HTTPS URL displayed on `/` for one-click copy (`https://` required in `prod`). |
 | `PORTAL_SHOW_ADMIN_LINK` | `--portal-show-admin-link` | `true` / `false` | Show the Admin Console link on the public status portal (`/admin` remains directly accessible). |
+| `DOCS_URL` | `--docs-url` | `""` | Optional documentation website URL surfaced on the Status Portal. |
+| `HOMEPAGE_URL` | `--homepage-url` | `""` | Optional project homepage URL surfaced on the Status Portal. |
 
 ---
 
@@ -60,7 +62,7 @@ Copy [`.env.example`](../.env.example) for a ready-to-edit template.
 
 ## Quotas & Retention
 
-Default quota is **1 MiB per user** and can be customized globally here or overridden per user from the Admin Console (`/admin/users`).
+Default quota is **500 KiB (`512000` bytes) per user** and can be customized globally here or overridden per user from the Admin Console (`/admin/users`).
 
 | Variable | CLI Flag | Default | Description |
 |---|---|---|---|

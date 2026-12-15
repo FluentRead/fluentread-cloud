@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="frCloudGrad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff6b98" />
+      <stop offset="52%" stop-color="#ef4776" />
+      <stop offset="100%" stop-color="#c91f54" />
+    </linearGradient>
+    <linearGradient id="frCloudHighlight" x1="16" y1="12" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#frCloudGrad)" />
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#frCloudHighlight)" />
+  <path
+    d="M44.5 43H22.2C17.1 43 13 38.9 13 33.8C13 29.2 16.4 25.4 20.8 24.7C22.3 19.6 27 16 32.5 16C39.1 16 44.5 21.1 44.8 27.6C48.3 28.4 51 31.6 51 35.4C51 39.6 48.1 43 44.5 43Z"
+    stroke="#ffffff"
+    stroke-width="3.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <rect x="27" y="30" width="10" height="8" rx="2.2" fill="#ffffff" />
+  <path
+    d="M29.2 30V27.8C29.2 26.25 30.45 25 32 25C33.55 25 34.8 26.25 34.8 27.8V30"
+    stroke="#ffffff"
+    stroke-width="2.4"
+    stroke-linecap="round"
+  />
+</svg>

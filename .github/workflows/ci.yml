@@ -54,6 +54,30 @@ jobs:
           CGO_ENABLED: "0"
         run: go build -trimpath -ldflags="-s -w" -o /tmp/fluentread-cloud ./cmd/server
 
+  docs:
+    name: Official Website & Docs Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Build VitePress site & verify zero dead links
+        working-directory: docs
+        env:
+          DOCS_BASE: /fluentread-cloud/
+        run: |
+          npm ci
+          npm run docs:build
+
   docker:
     name: Docker Multi-Stage Build Verification
     runs-on: ubuntu-latest

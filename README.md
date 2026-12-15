@@ -4,14 +4,15 @@
 
 **Zero-knowledge end-to-end encrypted cloud backup & multi-device sync server for [FluentRead](https://github.com/FluentRead/FluentRead).**
 
-Single Go binary · Embedded SQLite · Built-in Modern Web Console · Self-Host in 60 Seconds
+Single Go binary · Embedded SQLite · Built-in Modern Web Console & Analytics · Self-Host in 60 Seconds
 
+[![Official Website & Docs](https://img.shields.io/badge/Docs-Official%20Website-ef4776?logo=vitepress&logoColor=white)](https://fluentread.github.io/fluentread-cloud/en/)
 [![Go 1.23+](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Vue 3 + Tailwind](https://img.shields.io/badge/Console-Vue%203%20%2B%20Tailwind-ef4776)](#built-in-web-console)
 [![Zero-Knowledge E2EE](https://img.shields.io/badge/Security-Zero--Knowledge%20E2EE-10B981)](docs/security.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-English | [简体中文](README_ZH.md)
+English | [简体中文](README_ZH.md) · [Official Website](https://fluentread.github.io/fluentread-cloud/en/) · [Quick Start](https://fluentread.github.io/fluentread-cloud/en/guide/quick-start) · [API Reference](https://fluentread.github.io/fluentread-cloud/en/reference/api)
 
 <br />
 
@@ -29,8 +30,8 @@ English | [简体中文](README_ZH.md)
 
 - **True Zero-Knowledge E2EE** — Passphrases and keys never leave the FluentRead browser extension (`PBKDF2-SHA256` 600k → `AES-256-GCM` wrapped VMK → per-upload `HKDF-SHA256` subkeys). Neither the server nor the Admin Console can read your settings, API keys, or wordbooks.
 - **Single Binary, Zero External Dependencies** — Built with pure Go 1.23 `net/http` (`CGO_ENABLED=0`), embedded SQLite (`WAL`, `secure_delete=1`, `0600` perms), and an embedded Vue 3 + Tailwind CSS Web Console compiled straight into one static binary or hardened non-root Docker container.
-- **Built-in Status Portal & Optional Admin Console** — Share `/` so users can copy your endpoint in one click; optionally set `ADMIN_TOKEN` to unlock `/admin` for user lifecycle controls (suspend/unsuspend, per-user quotas, single-session revoke, admin vault reset), SQLite WAL checkpoint & one-click `VACUUM INTO` backups, manual GC, audit logs, and live mailer testing.
-- **Production Abuse & Access Control Built In** — Passwordless email OTP, step-up OTP for destructive actions, registration policies (`open` / `allowlist` / `closed`), global user & storage caps, rotating refresh tokens with reuse detection, `500 KB` default per-user quota with smart snapshot auto-pruning, and automatic background garbage collection.
+- **Built-in Status Portal & Analytics Admin Console** — Share `/` so users can copy your endpoint in one click; optionally set `ADMIN_TOKEN` to unlock `/admin` for real-time 7/14/30-day sync & user trend charts, quota distribution, user lifecycle controls (suspend/unsuspend, per-user quotas, single-session revoke, admin vault reset), GC dry-run preview, SQLite WAL checkpoint & one-click `VACUUM INTO` backups, searchable/exportable audit logs (CSV/JSON), a 10-point Security Readiness Checklist, and live mailer diagnostics.
+- **Production Abuse & Access Control Built In** — Passwordless email OTP, step-up OTP for destructive actions, registration policies (`open` / `allowlist` / `closed`), global user & storage caps, rotating refresh tokens with reuse detection, `500 KiB` default per-user quota with smart snapshot auto-pruning, and automatic background garbage collection.
 
 ---
 
@@ -50,7 +51,7 @@ Edit `.env` to fill in the required secrets (`openssl rand -hex 32` for `JWT_SEC
 docker compose up -d --build
 ```
 
-The server listens on `127.0.0.1:8080`. Put Caddy or Nginx in front for HTTPS — see [Production Deployment Guide](docs/deployment.md).
+The server listens on `127.0.0.1:8080`. Put Caddy or Nginx in front for HTTPS — see the [60-Second Quick Start](https://fluentread.github.io/fluentread-cloud/en/guide/quick-start) or [Production Deployment Guide](docs/deployment.md).
 
 ### Option 2: Local Development
 
@@ -82,14 +83,14 @@ Both pages are embedded inside the Go binary with zero external CDN requests, Li
 
 | Route | Access | What It Does |
 |---|---|---|
-| `/` | Public | Instance status, copyable server endpoint, 3-step ZK visual guide, and quota limits |
-| `/admin` | Opt-in (`ADMIN_TOKEN`) | Overview KPIs, Users (filter, suspend/unsuspend, per-user quota, per-session revoke, vault reset), Storage (WAL checkpoint, `VACUUM INTO` backup, manual GC), Audit Log, Read-only Config, and Test Mailer |
+| `/` | Public | Instance status, uptime, copyable server endpoint, 3-step ZK visual guide, and quota limits |
+| `/admin` | Opt-in (`ADMIN_TOKEN`) | Overview KPIs & 7/14/30d trend charts, Users (search, filter, sort, suspend/unsuspend, per-user quota, per-session revoke, vault reset), Storage (SQLite internals, GC dry-run preview & live GC, WAL checkpoint, `VACUUM INTO` backup), Searchable & Exportable Audit Log (CSV/JSON), Security Checklist, and Test Mailer with latency diagnostics |
 
 > [!NOTE]
 > **Safe by default:** When `ADMIN_TOKEN` is unset, all `/api/admin/*` endpoints remain disabled (`503`). Even when enabled, the Admin Console exposes **ciphertext metadata only** — never plaintext user data or keys.
 
 <details>
-<summary>Preview Status Portal & User Quota Inspector</summary>
+<summary>Preview Status Portal, User Quota Drawer, Storage & Audit Logs</summary>
 <br />
 <p align="center">
   <picture>
@@ -100,6 +101,12 @@ Both pages are embedded inside the Go binary with zero external CDN requests, Li
 </p>
 <p align="center">
   <img alt="User Metadata & Per-User Quota Drawer" src="docs/images/admin-users-drawer.png" width="88%" />
+</p>
+<p align="center">
+  <img alt="Storage & SQLite Maintenance" src="docs/images/admin-storage-light.png" width="88%" />
+</p>
+<p align="center">
+  <img alt="Security Audit Logs & Export" src="docs/images/admin-audit-light.png" width="88%" />
 </p>
 </details>
 
@@ -119,21 +126,24 @@ Only the core variables you need to get started. Secrets are **environment-varia
 | `CORS_ORIGINS` | *(required)* | Exact allowed extension IDs or HTTPS origins |
 | `MAILER_MODE` | `resend` | `smtp` (recommended for self-hosting) or `resend` |
 | `TRUSTED_PROXIES` | `""` | Reverse-proxy CIDRs (e.g. `127.0.0.1/32,::1/128`) |
-| `MAX_USER_STORAGE_BYTES` | `1048576` (1 MiB) | Default storage quota per user (overridable in `/admin`) |
+| `MAX_USER_STORAGE_BYTES` | `512000` (500 KiB) | Default storage quota per user (overridable in `/admin`) |
 | `REGISTRATION_MODE` | `open` | New-user registration policy: `open`, `allowlist`, or `closed` |
 | `SITE_NAME` / `PUBLIC_URL` | `FluentRead Cloud` | Optional branding & copyable URL on `/` |
 
-See the complete 25+ variable & CLI flag reference in [`docs/configuration.md`](docs/configuration.md) or copy [`.env.example`](.env.example).
+See the complete configuration & CLI flag reference on the [Official Docs](https://fluentread.github.io/fluentread-cloud/en/reference/configuration), in [`docs/configuration.md`](docs/configuration.md), or copy [`.env.example`](.env.example).
 
 ---
 
 ## Documentation
 
+Browse the full interactive website at **[fluentread.github.io/fluentread-cloud](https://fluentread.github.io/fluentread-cloud/en/)** ([简体中文官网](https://fluentread.github.io/fluentread-cloud/)) or read the repository docs directly:
+
 | Guide | Contents |
 |---|---|
-| [Deployment Guide](docs/deployment.md) | Docker Compose, Caddy/Nginx HTTPS, SMTP/Resend, Extension IDs, SQLite backups |
+| [Official Website & Quick Start](https://fluentread.github.io/fluentread-cloud/en/guide/quick-start) | Interactive E2EE architecture diagram, 60-second deploy strip, and beginner guides |
+| [Deployment Guide](docs/deployment.md) | Docker Compose, Caddy/Nginx/Traefik HTTPS, systemd, SMTP/Resend, SQLite backups |
 | [Configuration Reference](docs/configuration.md) | Every environment variable, CLI flag, quota, and rate-limit option |
-| [HTTP API Reference](docs/api.md) | Full Client `/v1/*` and Admin `/api/admin/*` endpoints |
+| [HTTP API Reference](docs/api.md) | Full Client `/v1/*` and Admin `/api/admin/*` analytics, GC, and export endpoints |
 | [Security & Privacy Architecture](docs/security.md) | Cryptographic flow, zero-knowledge boundaries, and defense-in-depth |
 | [Security Policy](SECURITY.md) & [Contributing](CONTRIBUTING.md) | Vulnerability reporting and local development workflow |
 

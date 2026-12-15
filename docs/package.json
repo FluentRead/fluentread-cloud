@@ -1,0 +1,18 @@
+{
+  "name": "fluentread-cloud-docs",
+  "version": "1.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev .",
+    "docs:dev": "vitepress dev .",
+    "build": "vitepress build .",
+    "docs:build": "vitepress build .",
+    "preview": "vitepress preview .",
+    "docs:preview": "vitepress preview ."
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.3",
+    "vue": "^3.5.13"
+  }
+}
