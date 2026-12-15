@@ -50,13 +50,13 @@ ADMIN_TOKEN=dev-admin-token-change-me make dev
           id: 'extension' as const,
           step: '03',
           label: 'Connect Extension',
-          title: 'Pair FluentRead Browser Extension in 3 Clicks',
+          title: 'Pair FluentRead Browser Extension in 3 Steps',
           desc: 'Point the extension to your self-hosted HTTPS URL, verify your email OTP, and set your local passphrase.',
-          code: `1. Open FluentRead Options -> Cloud Backup -> FluentRead Cloud
-2. Click the corner gear icon -> switch endpoint to "Custom"
+          code: `1. Open FluentRead Settings -> Cloud Backup -> FluentRead Cloud
+2. Click the corner gear icon -> switch to Custom Server URL
 3. Paste your server URL (e.g. https://cloud.yourdomain.com)
 4. Sign in with the 6-digit email OTP
-5. Create a local sync passphrase -> Encrypted multi-device sync is live!`,
+5. Create a local sync passphrase -> Encrypted multi-device sync is live`,
         },
       ]
     : [
@@ -102,10 +102,10 @@ ADMIN_TOKEN=dev-admin-token-change-me make dev
           title: '3 步接入 FluentRead 浏览器扩展',
           desc: '在扩展中填入你的 HTTPS 服务地址，完成邮箱验证码登录并设置本地同步口令，即可跨设备自动同步。',
           code: `1. 打开 FluentRead 设置 -> 云备份 -> FluentRead 云
-2. 点击左下角齿轮图标 -> 切换服务端点为「自定义」
+2. 点击角落齿轮图标 -> 切换为「自建服务地址」
 3. 粘贴你的服务端地址（如 https://cloud.yourdomain.com）
 4. 输入邮箱并填写 6 位验证码登录
-5. 设置仅保存在本地的加密口令 -> 开启零知识多端同步！`,
+5. 设置仅保存在本地的加密口令 -> 开启零知识多端同步`,
         },
       ],
 )
@@ -151,7 +151,7 @@ async function copyCode() {
           <p>{{ currentTab.desc }}</p>
         </div>
         <button type="button" class="deploy-copy-btn" @click="copyCode">
-          {{ copied ? (isEn ? 'Copied ✓' : '已复制 ✓') : isEn ? 'Copy' : '复制命令' }}
+          {{ copied ? (isEn ? 'Copied' : '已复制') : isEn ? 'Copy' : '复制命令' }}
         </button>
       </div>
       <pre class="deploy-pre"><code>{{ currentTab.code }}</code></pre>
@@ -161,18 +161,18 @@ async function copyCode() {
 
 <style scoped>
 .deploy-shell {
-  background: var(--frc-surface);
-  border: 1px solid var(--frc-line);
-  border-radius: 20px;
+  background: var(--fr-surface);
+  border: 1px solid var(--fr-line);
+  border-radius: var(--fr-radius-lg);
   overflow: hidden;
-  box-shadow: var(--frc-shadow-md);
+  box-shadow: var(--fr-shadow-xs);
 }
 
 .deploy-tabs {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-bottom: 1px solid var(--frc-line);
-  background: var(--frc-surface-soft);
+  border-bottom: 1px solid var(--fr-line);
+  background: var(--fr-surface-soft);
 }
 
 .deploy-tab {
@@ -180,39 +180,42 @@ async function copyCode() {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 15px 16px;
-  font-size: 14px;
+  padding: 13px 16px;
+  font-size: 13.5px;
   font-weight: 600;
-  color: var(--frc-muted);
+  color: var(--fr-muted);
   border: none;
   border-bottom: 2px solid transparent;
   background: transparent;
   cursor: pointer;
-  transition: color 0.16s ease, background 0.16s ease, border-color 0.16s ease;
+  transition: color var(--fr-duration-fast) var(--fr-ease-out),
+    background-color var(--fr-duration-fast) var(--fr-ease-out),
+    border-color var(--fr-duration-fast) var(--fr-ease-out);
 }
 
 .deploy-tab:hover {
-  color: var(--frc-ink);
+  color: var(--fr-ink);
 }
 
 .deploy-tab.active {
-  color: var(--frc-brand-strong);
-  background: var(--frc-surface);
-  border-bottom-color: var(--frc-brand);
+  color: var(--fr-brand-strong);
+  background: var(--fr-surface);
+  border-bottom-color: var(--fr-brand);
 }
 
 .deploy-tab-step {
   font-family: var(--vp-font-family-mono);
   font-size: 11px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--frc-brand-soft);
-  color: var(--frc-brand-strong);
+  border-radius: var(--fr-radius-full);
+  background: var(--fr-brand-soft);
+  color: var(--fr-brand-strong);
 }
 
 .deploy-body {
-  padding: 22px 24px 24px;
+  padding: 20px 22px 22px;
 }
 
 .deploy-meta {
@@ -220,50 +223,52 @@ async function copyCode() {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 
 .deploy-meta h4 {
-  font-size: 1.05rem;
-  font-weight: 700;
+  font-size: 1rem;
+  font-weight: 600;
   margin: 0 0 4px;
-  color: var(--frc-ink);
+  color: var(--fr-ink);
 }
 
 .deploy-meta p {
-  font-size: 0.9rem;
-  color: var(--frc-muted);
+  font-size: 0.88rem;
+  color: var(--fr-muted);
   margin: 0;
   line-height: 1.6;
 }
 
 .deploy-copy-btn {
   flex-shrink: 0;
-  padding: 8px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--frc-line-strong);
-  background: var(--frc-surface-soft);
-  color: var(--frc-ink);
-  font-size: 13px;
+  min-height: 34px;
+  padding: 0 13px;
+  border-radius: var(--fr-radius-sm);
+  border: 1px solid var(--fr-line-strong);
+  background: var(--fr-surface);
+  color: var(--fr-ink);
+  font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: border-color 0.16s ease, color 0.16s ease;
+  transition: border-color var(--fr-duration-fast) var(--fr-ease-out),
+    color var(--fr-duration-fast) var(--fr-ease-out);
 }
 
 .deploy-copy-btn:hover {
-  border-color: var(--frc-brand);
-  color: var(--frc-brand-strong);
+  border-color: var(--fr-brand);
+  color: var(--fr-brand-strong);
 }
 
 .deploy-pre {
   margin: 0;
-  padding: 18px 20px;
-  border-radius: 14px;
-  background: var(--frc-code-bg);
-  border: 1px solid var(--frc-code-border);
-  color: var(--frc-code-fg);
+  padding: 16px 18px;
+  border-radius: var(--fr-radius-sm);
+  background: var(--fr-code-bg);
+  border: 1px solid var(--fr-code-border);
+  color: var(--fr-code-fg);
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
+  font-size: 12.5px;
   line-height: 1.7;
   overflow-x: auto;
 }
@@ -275,7 +280,7 @@ async function copyCode() {
 
   .deploy-tab {
     justify-content: flex-start;
-    border-bottom: 1px solid var(--frc-line);
+    border-bottom: 1px solid var(--fr-line);
   }
 
   .deploy-meta {

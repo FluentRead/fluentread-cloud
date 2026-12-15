@@ -112,7 +112,7 @@ export default defineConfig({
   appearance: true,
   srcExclude: ['api.md', 'configuration.md', 'deployment.md', 'security.md'],
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: `${DOCS_BASE}logo.svg` }],
+    ['link', { rel: 'icon', type: 'image/png', href: `${DOCS_BASE}brand-icon.png` }],
     ['meta', { name: 'theme-color', content: '#ef4776', media: '(prefers-color-scheme: light)' }],
     ['meta', { name: 'theme-color', content: '#14171c', media: '(prefers-color-scheme: dark)' }],
     ['meta', { property: 'og:type', content: 'website' }],
@@ -142,7 +142,7 @@ export default defineConfig({
     },
   },
   themeConfig: {
-    logo: '/logo.svg',
+    logo: '/brand-icon.png',
     siteTitle: 'FluentRead Cloud',
     socialLinks: [{ icon: 'github', link: REPO_URL }],
     search: {

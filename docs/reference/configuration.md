@@ -19,7 +19,7 @@ FluentRead Cloud 支持通过 **环境变量** 与 **命令行参数（CLI Flags
 | `DB_DSN` | `--db-dsn` | `./data/dev.db` / *（必填）* | SQLite 文件路径；`prod` 模式拒绝任何 `:memory:` 形式 |
 | `SITE_NAME` | `--site-name` | `FluentRead Cloud` | 公开状态页与后台显示的站点名称（≤ 64 字符） |
 | `PUBLIC_URL` | `--public-url` | *（自动探测）* | 对外公开 HTTPS 地址，用于状态页一键复制（`prod` 下若设置则须为 `https://`） |
-| `PORTAL_SHOW_ADMIN_LINK` | `--portal-show-admin-link` | `true` / `false` | 是否在公开状态页 `/` 显示管理后台入口链接（不影响直接访问 `/admin`） |
+| `PUBLIC_SHOW_ADMIN_LINK` | `--public-show-admin-link` | `true` / `false` | 是否在公开状态页 `/` 显示管理后台入口链接（生产默认 `false` 以最小化后台暴露面，不影响直接访问 `/admin`；兼容旧变量 `PORTAL_SHOW_ADMIN_LINK`） |
 | `DOCS_URL` | `--docs-url` | `""` | 可选，公开状态页展示的文档站链接 |
 | `HOMEPAGE_URL` | `--homepage-url` | `""` | 可选，公开状态页展示的官网主页链接 |
 

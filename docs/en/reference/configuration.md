@@ -19,7 +19,7 @@ Configuration precedence is strictly:
 | `DB_DSN` | `--db-dsn` | `./data/dev.db` / *(required)* | SQLite file path. All `:memory:` forms are rejected in `prod`. |
 | `SITE_NAME` | `--site-name` | `FluentRead Cloud` | Instance display name shown on the Status Portal & Console (`<= 64` chars). |
 | `PUBLIC_URL` | `--public-url` | *(auto-detected)* | Public HTTPS URL displayed on `/` for one-click copy (`https://` required in `prod`). |
-| `PORTAL_SHOW_ADMIN_LINK` | `--portal-show-admin-link` | `true` / `false` | Show the `/admin` shortcut on the public status portal (`/admin` remains directly accessible). |
+| `PUBLIC_SHOW_ADMIN_LINK` | `--public-show-admin-link` | `true` / `false` | Show the `/admin` shortcut on the public status portal (defaults to `false` in `prod` to minimize admin surface; `/admin` remains directly accessible; legacy `PORTAL_SHOW_ADMIN_LINK` supported as fallback). |
 | `DOCS_URL` | `--docs-url` | `""` | Optional documentation website URL surfaced on the Status Portal. |
 | `HOMEPAGE_URL` | `--homepage-url` | `""` | Optional project homepage URL surfaced on the Status Portal. |
 

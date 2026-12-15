@@ -56,24 +56,27 @@ Allowed `{slot}` names: `settings`, `vocabulary`, `corrections`, `materials`.
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `GET` | `/api/admin/session` | Optional Cookie | Returns `{ admin_enabled, authenticated, expires_at }` |
-| `POST` | `/api/admin/login` | Token + CSRF | Verifies `ADMIN_TOKEN` (constant-time, rate-limited) and sets session cookie |
+| `POST` | `/api/admin/login` | Token + CSRF | Verifies `ADMIN_TOKEN` (constant-time; 5 failures / 15m triggers `429` + `Retry-After` + `admin_login_locked`) and sets session cookie |
 | `POST` | `/api/admin/logout` | Cookie + CSRF | Revokes current admin session and clears cookie (`204`) |
+| `GET` | `/api/admin/sessions` | Admin Cookie | Lists active admin sessions (`id`, `is_current`, `ip`, `user_agent`, `created_at`, `last_seen_at`, `expires_at`) |
+| `DELETE` | `/api/admin/sessions/{id}` | Cookie + CSRF | Revokes a single admin session (`204`, logs `admin_session_revoke`) |
+| `DELETE` | `/api/admin/sessions` | Cookie + CSRF | Revokes all other active admin sessions (or all with `?include_current=true`, logs `admin_sessions_revoke_others` / `admin_sessions_revoke_all`) |
 | `GET` | `/api/admin/overview` | Admin Cookie | KPI metrics (`active_users_24h/7d/30d`, `suspended_users`, SQLite page/WAL/freelist stats, `table_row_counts`), `top_consumers`, runtime & security posture, plus `analytics` (`?days=7\|14\|30`) |
 | `GET` | `/api/admin/analytics` | Admin Cookie | Standalone `analytics` payload (`trends`, `quota_buckets`, `audit_summary_window`) for `?days=7\|14\|30` |
 | `GET` | `/api/admin/users` | Admin Cookie | Searchable, filterable, sortable, paginated user metadata (`?q=&filter=active\|suspended\|near_quota\|uninit&sort=storage_desc\|storage_asc\|last_active_desc\|created_desc\|snapshots_desc&page=&limit=`) |
-| `GET` | `/api/admin/users/{id}` | Admin Cookie | Single user vault/KDF/slot/snapshot/session metadata + `recent_audit` (latest 20 events; zero plaintext) |
+| `GET` | `/api/admin/users/{id}` | Admin Cookie | Single user safe metadata + `recent_audit` (latest 20 events); strictly zero raw ciphertext, `wrapped_vmk`, or `kdf_salt` — exposes `schema_version`, `sha256_prefix`, `cipher_fingerprint`, `is_opaque_ciphertext: true` |
 | `PATCH` | `/api/admin/users/{id}/quota` | Admin Cookie + CSRF | Set per-user `quota_bytes` override (`64 KiB..1 GiB`) or explicit `null` for default |
-| `PATCH` | `/api/admin/users/{id}/status` | Admin Cookie + CSRF | Suspend or re-enable a user (`{"status": "active" \| "suspended"}`; suspending revokes all sessions) |
-| `POST` | `/api/admin/users/{id}/revoke-sessions` | Admin Cookie + CSRF | Immediately revoke all active sessions for the user |
+| `PATCH` | `/api/admin/users/{id}/status` | Admin Cookie + CSRF | Suspend/re-enable user (`{"status": "active" \| "suspended", "reason"?: "..."}`; aliases `POST .../suspend` & `/unsuspend`; suspending revokes all sessions) |
+| `POST` | `/api/admin/users/{id}/revoke-sessions` | Admin Cookie + CSRF | Immediately revoke all active sessions for the user (optional `{"reason"?: "..."}`) |
 | `DELETE` | `/api/admin/users/{id}/sessions/{sessionId}` | Admin Cookie + CSRF | Revoke a single device session for the user (`204`) |
-| `POST` | `/api/admin/users/{id}/reset-vault` | Admin Cookie + CSRF | Wipe user's encrypted vault and revoke all sessions (`{"confirm_email": "<email>"}`) while preserving account & quota |
-| `DELETE` | `/api/admin/users/{id}` | Admin Cookie + CSRF | Permanently delete user and purge all ciphertext & metadata (`204`) |
+| `POST` | `/api/admin/users/{id}/reset-vault` | Admin Cookie + CSRF | Wipe user's encrypted vault and revoke sessions (`{"confirm_email": "<email>", "reason"?: "..."}`; alias `POST .../vault/reset`) while preserving account & quota |
+| `DELETE` | `/api/admin/users/{id}` | Admin Cookie + CSRF | Permanently delete user and purge all ciphertext & metadata (`204`; optional `{"reason"?: "..."}`) |
 | `GET` | `/api/admin/storage` | Admin Cookie | Per-slot ciphertext distribution, SQLite internals, `table_row_counts`, reclaimable GC counts/bytes, and `maintenance` timestamps |
 | `GET` | `/api/admin/maintenance/gc/preview` | Admin Cookie | Dry-run GC preview returning reclaimable row counts and estimated bytes |
 | `POST` | `/api/admin/maintenance/gc` | Admin Cookie + CSRF | Trigger GC (supports `?dry_run=true` preview; alias `POST /api/admin/gc`) and return before/after DB sizes & reclaimed rows |
 | `POST` | `/api/admin/maintenance/checkpoint` | Admin Cookie + CSRF | Run `PRAGMA wal_checkpoint(TRUNCATE)` + `PRAGMA optimize` and return before/after sizes & `reclaimed_wal_bytes` |
-| `GET` | `/api/admin/maintenance/backup` | Admin Cookie | Stream a transactionally consistent `VACUUM INTO` SQLite `.db` backup download (audited) |
+| `GET` | `/api/admin/maintenance/backup` | Admin Cookie | Stream a transactionally consistent `VACUUM INTO` SQLite `.db` backup download (always records `admin_backup_download` with byte size & IP) |
 | `GET` | `/api/admin/audit` | Admin Cookie | Searchable, paginated privacy-masked audit log (`?q=&actor_type=&action=&status=&from=&to=&page=&limit=`) with `summary` |
-| `GET` | `/api/admin/audit/export` | Admin Cookie | Export filtered audit logs (`?format=csv\|json&limit=5000` + audit filter params; CSV formula-injection safe) |
+| `GET` | `/api/admin/audit/export` | Admin Cookie | Export filtered audit logs (`?format=csv\|json&limit=5000` + audit filter params; CSV formula-injection safe; always records `admin_audit_export`) |
 | `GET` | `/api/admin/config` | Admin Cookie | Read-only sanitized runtime config (secrets strictly boolean status only) + 10-point security `checklist` |
 | `POST` | `/api/admin/mailer/test` | Admin Cookie + CSRF | Send a live test email via configured SMTP/Resend mailer with `latency_ms` & non-secret `diagnostics` |

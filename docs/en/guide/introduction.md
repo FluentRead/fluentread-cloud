@@ -24,6 +24,7 @@ Every byte is encrypted **inside your browser before touching the network**. Nei
 ### 1. True Zero-Knowledge End-to-End Encryption
 - Your sync passphrase never leaves the browser. FluentRead derives a 256-bit KEK using `PBKDF2-SHA256` (600,000 iterations + random 32-byte salt) and wraps a random 256-bit Vault Master Key (VMK) with `AES-256-GCM`.
 - Every slot upload derives a fresh per-upload 256-bit content key via `HKDF-SHA256` and encrypts the payload with `AES-256-GCM` plus AAD binding the slot name and vault version.
+- **Zero Offline Brute-Force Surface in Admin APIs**: Many systems mistakenly assume exposing encrypted blobs in an admin console is harmless—yet leaking `kdf_salt`, `wrapped_vmk`, and raw ciphertext together enables offline GPU passphrase cracking if an admin session is compromised. FluentRead Cloud strictly withholds raw ciphertext, salts, and wrapped keys from all `/api/admin/*` responses, exposing only truncated integrity fingerprints.
 - Even a full SQLite dump or an authenticated Admin Console session yields zero plaintext.
 
 ### 2. Single Static Go Binary + Embedded SQLite
@@ -31,9 +32,9 @@ Every byte is encrypted **inside your browser before touching the network**. Nei
 - No PostgreSQL, MySQL, Redis, or external object storage required.
 - Both the Public Status Portal (`/`) and Admin Console (`/admin`) are compiled straight into the binary with zero external CDN requests.
 
-### 3. Built-in Status Portal & Modern Admin Console
-- **Public Status Portal (`/`)**: Shows live instance health, registration policy, quota limits, and a one-click copyable server URL for your users.
-- **Opt-in Admin Console (`/admin`)**: Disabled by default (`503` when `ADMIN_TOKEN` is unset). Once enabled, it provides real-time KPIs, 7/14/30-day activity & sync trends, per-user quota overrides, account suspension, single-device session revocation, GC dry-run preview, one-click `VACUUM INTO` backups, and CSV/JSON audit export.
+### 3. Built-in Status Portal & Zero-Knowledge Admin Console
+- **Public Status Portal (`/`)**: Calm, FluentRead-native setup page with live health status, transparent privacy boundary, 3-step extension pairing guide, and one-click endpoint copy. In production, the admin link stays hidden by default (`PUBLIC_SHOW_ADMIN_LINK=false`) to avoid advertising `/admin`.
+- **Opt-in Admin Console (`/admin`)**: Disabled by default (`503` when `ADMIN_TOKEN` is unset). Once enabled, it provides **Privacy Mask** (default ON), 4 crisp KPIs, 7/14/30-day trends, unit-aware `KB/MB` quota overrides, the Zero-Knowledge Envelope Inspector, Active Admin Sessions revocation, operator reason audit prompts, GC dry-run preview, security-warned audited `VACUUM INTO` backups, and audited CSV/JSON audit export.
 
 ### 4. Production Abuse & Quota Controls
 - **Passwordless Email OTP**: 6-digit codes stored as HMAC-SHA256 hashes (10m TTL, max 5 attempts) with per-email cooldown and hourly caps.
