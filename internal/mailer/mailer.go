@@ -168,6 +168,11 @@ func (m *StubMailer) SendOTP(_ context.Context, email, purpose, code string, ttl
 func (m *StubMailer) SendSecurityAlert(_ context.Context, email, event, message string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.FailNext != nil {
+		err := m.FailNext
+		m.FailNext = nil
+		return err
+	}
 	m.alerts = append(m.alerts, SentAlert{
 		Email:   email,
 		Event:   event,

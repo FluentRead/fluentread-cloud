@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
+
+	"fluentread-cloud/internal/domain"
 )
 
 func TestOpenUpgradesLegacyV11Schema(t *testing.T) {
@@ -152,8 +155,27 @@ VALUES ('u_legacy', 'legacy@fluentread.app', '2026-12-01T00:00:00Z', '2026-12-01
 	if err != nil || !hasDisabledAt {
 		t.Fatalf("expected users.disabled_at after upgrade, exists=%v err=%v", hasDisabledAt, err)
 	}
+	hasAuditUserID, err := columnExists(ctx, st.db, "audit_logs", "user_id")
+	if err != nil || !hasAuditUserID {
+		t.Fatalf("expected audit_logs.user_id after upgrade, exists=%v err=%v", hasAuditUserID, err)
+	}
 	u, err := st.GetUserByID(ctx, "u_legacy")
 	if err != nil || u.Email != "legacy@fluentread.app" || u.DisabledAt != nil {
 		t.Fatalf("expected preserved legacy user, got user=%+v err=%v", u, err)
+	}
+
+	// Verify v1.3 analytics, audit, user detail, and storage queries run cleanly on upgraded legacy DB.
+	now := time.Now().UTC()
+	if _, err := st.GetAdminAnalytics(ctx, now, 14, 512000); err != nil {
+		t.Fatalf("GetAdminAnalytics failed on upgraded legacy DB: %v", err)
+	}
+	if _, _, _, err := st.ListAuditLogs(ctx, domain.AuditLogFilter{Limit: 10}); err != nil {
+		t.Fatalf("ListAuditLogs failed on upgraded legacy DB: %v", err)
+	}
+	if _, err := st.GetAdminUserDetail(ctx, "u_legacy", now, 512000); err != nil {
+		t.Fatalf("GetAdminUserDetail failed on upgraded legacy DB: %v", err)
+	}
+	if _, err := st.GetAdminStorageStats(ctx, now); err != nil {
+		t.Fatalf("GetAdminStorageStats failed on upgraded legacy DB: %v", err)
 	}
 }

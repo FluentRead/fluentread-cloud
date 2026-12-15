@@ -170,6 +170,24 @@ func TestV12ConfigOptionsAndValidation(t *testing.T) {
 	if _, err := Load(nil, envMap(map[string]string{"MAILER_FROM": "not-an-email"})); err == nil || !strings.Contains(err.Error(), "MAILER_FROM") {
 		t.Fatalf("expected MAILER_FROM RFC5322 error, got %v", err)
 	}
+
+	// Optional DOCS_URL and HOMEPAGE_URL parsing, trailing slash trimming, CLI override, and unsafe scheme rejection.
+	linkCfg, err := Load([]string{"--docs-url=https://docs.example.com/guide/"}, envMap(map[string]string{
+		"HOMEPAGE_URL": "https://fluentread.example.com/",
+		"DOCS_URL":     "https://ignored.example.com/",
+	}))
+	if err != nil {
+		t.Fatalf("valid link URLs failed: %v", err)
+	}
+	if linkCfg.DocsURL != "https://docs.example.com/guide" || linkCfg.HomepageURL != "https://fluentread.example.com" {
+		t.Fatalf("unexpected link URLs: docs=%q homepage=%q", linkCfg.DocsURL, linkCfg.HomepageURL)
+	}
+	if _, err := Load(nil, envMap(map[string]string{"DOCS_URL": "javascript:alert(1)"})); err == nil || !strings.Contains(err.Error(), "DOCS_URL") {
+		t.Fatalf("expected DOCS_URL javascript: scheme rejection, got %v", err)
+	}
+	if _, err := Load(nil, envMap(map[string]string{"HOMEPAGE_URL": "ftp://example.com"})); err == nil || !strings.Contains(err.Error(), "HOMEPAGE_URL") {
+		t.Fatalf("expected HOMEPAGE_URL ftp: scheme rejection, got %v", err)
+	}
 }
 
 func TestProdValidationFailFast(t *testing.T) {

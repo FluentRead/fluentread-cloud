@@ -63,7 +63,7 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.recordAudit(r, "user", "auth_login", maskEmailAddress(resp.User.Email), "ok", "session created")
+	s.recordAuditForUser(r, "user", "auth_login", maskEmailAddress(resp.User.Email), resp.User.ID, "ok", "session created")
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -153,6 +153,6 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.recordAudit(r, "user", "account_delete", principal.UserID, "ok", "self-service account deletion")
+	s.recordAuditForUser(r, "user", "account_delete", principal.UserID, principal.UserID, "ok", "self-service account deletion")
 	w.WriteHeader(http.StatusNoContent)
 }

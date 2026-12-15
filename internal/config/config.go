@@ -30,9 +30,11 @@ const (
 type Config struct {
 	Env string
 
-	Version   string
-	SiteName  string
-	PublicURL string
+	Version     string
+	SiteName    string
+	PublicURL   string
+	DocsURL     string
+	HomepageURL string
 
 	HTTPAddr string
 	DBDSN    string
@@ -83,7 +85,7 @@ type Config struct {
 }
 
 // AppVersion can be overridden at build time via -ldflags "-X fluentread-cloud/internal/config.AppVersion=v1.x.y".
-var AppVersion = "1.2.0"
+var AppVersion = "1.3.0"
 
 // DefaultForEnv returns environment-appropriate defaults for dev, test, or prod.
 func DefaultForEnv(env string) Config {
@@ -238,6 +240,12 @@ func applyEnv(cfg *Config, getenv func(string) (string, bool)) error {
 	}
 	if v, ok := getenv("PUBLIC_URL"); ok && strings.TrimSpace(v) != "" {
 		cfg.PublicURL = strings.TrimRight(strings.TrimSpace(v), "/")
+	}
+	if v, ok := getenv("DOCS_URL"); ok && strings.TrimSpace(v) != "" {
+		cfg.DocsURL = strings.TrimRight(strings.TrimSpace(v), "/")
+	}
+	if v, ok := getenv("HOMEPAGE_URL"); ok && strings.TrimSpace(v) != "" {
+		cfg.HomepageURL = strings.TrimRight(strings.TrimSpace(v), "/")
 	}
 	if v, ok := getenv("HTTP_ADDR"); ok && strings.TrimSpace(v) != "" {
 		cfg.HTTPAddr = strings.TrimSpace(v)
@@ -403,6 +411,8 @@ func applyFlags(cfg *Config, args []string) error {
 		envFlag            = fs.String("env", cfg.Env, "runtime environment (dev|test|prod)")
 		siteNameFlag       = fs.String("site-name", cfg.SiteName, "display name shown on the built-in web portal")
 		publicURLFlag      = fs.String("public-url", cfg.PublicURL, "optional public HTTPS URL displayed on the status portal")
+		docsURLFlag        = fs.String("docs-url", cfg.DocsURL, "optional documentation URL displayed on the status portal")
+		homepageURLFlag    = fs.String("homepage-url", cfg.HomepageURL, "optional official homepage URL displayed on the status portal")
 		addrFlag           = fs.String("addr", cfg.HTTPAddr, "HTTP listen address")
 		dbDSNFlag          = fs.String("db-dsn", cfg.DBDSN, "SQLite database DSN")
 		mailerFlag         = fs.String("mailer", cfg.MailerMode, "mailer mode (console|stub|resend|smtp)")
@@ -443,6 +453,10 @@ func applyFlags(cfg *Config, args []string) error {
 			cfg.SiteName = strings.TrimSpace(*siteNameFlag)
 		case "public-url":
 			cfg.PublicURL = strings.TrimRight(strings.TrimSpace(*publicURLFlag), "/")
+		case "docs-url":
+			cfg.DocsURL = strings.TrimRight(strings.TrimSpace(*docsURLFlag), "/")
+		case "homepage-url":
+			cfg.HomepageURL = strings.TrimRight(strings.TrimSpace(*homepageURLFlag), "/")
 		case "addr":
 			cfg.HTTPAddr = strings.TrimSpace(*addrFlag)
 		case "db-dsn":
@@ -651,6 +665,16 @@ func (c Config) Validate() error {
 			errs = append(errs, "PUBLIC_URL must use https:// in prod")
 		}
 	}
+	if c.DocsURL != "" {
+		if err := validateOptionalLinkURL("DOCS_URL", c.DocsURL); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	if c.HomepageURL != "" {
+		if err := validateOptionalLinkURL("HOMEPAGE_URL", c.HomepageURL); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
 	if c.Env == EnvProd && c.AdminToken != "" && len(c.AdminToken) < 24 {
 		errs = append(errs, "ADMIN_TOKEN must be at least 24 characters in prod when enabled")
 	}
@@ -745,6 +769,17 @@ func IsInMemorySQLiteDSN(dsn string) bool {
 		}
 	}
 	return false
+}
+
+func validateOptionalLinkURL(name, raw string) error {
+	if len(raw) > 512 {
+		return fmt.Errorf("%s must be <= 512 characters", name)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+		return fmt.Errorf("%s must be a valid http:// or https:// URL (got %q)", name, raw)
+	}
+	return nil
 }
 
 func validateProdCORSOrigin(origin string) error {

@@ -9,6 +9,9 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_users_created_at
+    ON users (created_at);
+
 CREATE TABLE IF NOT EXISTS otp_challenges (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL,
@@ -50,6 +53,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires
 
 CREATE INDEX IF NOT EXISTS idx_sessions_revoked
     ON sessions (revoked_at);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_created_at
+    ON sessions (created_at);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_last_used_at
+    ON sessions (last_used_at);
 
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     token_hash TEXT PRIMARY KEY,
@@ -144,6 +153,9 @@ CREATE INDEX IF NOT EXISTS idx_vault_snapshots_slot_size
 CREATE INDEX IF NOT EXISTS idx_vault_snapshots_user_id_size
     ON vault_snapshots (user_id, id, byte_size);
 
+CREATE INDEX IF NOT EXISTS idx_vault_snapshots_created_at
+    ON vault_snapshots (created_at);
+
 CREATE TABLE IF NOT EXISTS usage_quotas (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     active_bytes INTEGER NOT NULL DEFAULT 0,
@@ -181,7 +193,8 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     action TEXT NOT NULL,
     target TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'ok',
-    detail TEXT NOT NULL DEFAULT ''
+    detail TEXT NOT NULL DEFAULT '',
+    user_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created
@@ -195,6 +208,22 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_status_id
     ON audit_logs (status, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id
+    ON audit_logs (actor, id DESC);
+
+CREATE TABLE IF NOT EXISTS daily_metrics (
+    day TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, metric)
+);
+
+CREATE TABLE IF NOT EXISTS system_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS admin_revoked_sessions (
     sid TEXT PRIMARY KEY,

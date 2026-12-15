@@ -138,8 +138,12 @@ type Store interface {
 
 	// Hygiene / GC & SQLite Maintenance
 	PurgeExpired(ctx context.Context, now time.Time) (PurgeStats, error)
+	PreviewPurgeExpired(ctx context.Context, now time.Time) (PurgeStats, int64, error)
+	GetDBSizeStats(ctx context.Context) domain.DBSizeStats
 	CheckpointWAL(ctx context.Context) (domain.DBSizeStats, error)
 	BackupToFile(ctx context.Context, destPath string) error
+	SetSystemMeta(ctx context.Context, key, value string, now time.Time) error
+	GetSystemMeta(ctx context.Context, keys ...string) (map[string]string, error)
 
 	// Admin Session Revocation (persistent across restarts)
 	RevokeAdminSession(ctx context.Context, sid string, expiresAt time.Time) error
@@ -147,9 +151,10 @@ type Store interface {
 
 	// Admin & Audit (Zero-Knowledge metadata & operational controls only)
 	RecordAuditLog(ctx context.Context, entry domain.AuditLogEntry) error
-	ListAuditLogs(ctx context.Context, action, status string, limit, offset int) ([]domain.AuditLogEntry, int64, error)
+	ListAuditLogs(ctx context.Context, filter domain.AuditLogFilter) ([]domain.AuditLogEntry, int64, domain.AuditLogSummary, error)
 	GetAdminOverview(ctx context.Context, now time.Time, defaultQuota int64) (domain.AdminOverviewStats, error)
-	ListAdminUsers(ctx context.Context, query, filter string, limit, offset int, now time.Time, defaultQuota int64) ([]domain.AdminUserSummary, int64, error)
+	GetAdminAnalytics(ctx context.Context, now time.Time, days int, defaultQuota int64) (domain.AdminAnalytics, error)
+	ListAdminUsers(ctx context.Context, query, filter, sort string, limit, offset int, now time.Time, defaultQuota int64) ([]domain.AdminUserSummary, int64, error)
 	GetAdminUserDetail(ctx context.Context, userID string, now time.Time, defaultQuota int64) (domain.AdminUserDetail, error)
 	SetUserQuotaOverride(ctx context.Context, userID string, quotaBytes *int64, now time.Time) error
 	GetAdminStorageStats(ctx context.Context, now time.Time) (domain.AdminStorageStats, error)

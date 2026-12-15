@@ -17,6 +17,8 @@ services:
       DB_DSN: "/data/fluentread-cloud.db"
       SITE_NAME: "${SITE_NAME:-FluentRead Cloud}"
       PUBLIC_URL: "${PUBLIC_URL:-}"
+      HOMEPAGE_URL: "${HOMEPAGE_URL:-}"
+      DOCS_URL: "${DOCS_URL:-}"
 
       # REQUIRED: Generate strong 32+ byte random secrets, e.g. `openssl rand -hex 32`
       # Secrets are read ONLY from environment variables (never CLI flags).

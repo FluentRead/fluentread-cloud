@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"fluentread-cloud/internal/config"
+	"fluentread-cloud/internal/domain"
 	"fluentread-cloud/internal/httpapi"
 	"fluentread-cloud/internal/mailer"
 	"fluentread-cloud/internal/service"
@@ -594,5 +598,382 @@ func TestAdminCSRFReverseProxySchemes(t *testing.T) {
 	h.ServeHTTP(rr3, req3)
 	if rr3.Code != http.StatusOK {
 		t.Fatalf("expected 200 for local loopback http Origin, got %d: %s", rr3.Code, rr3.Body.String())
+	}
+}
+
+func TestAdminV13AnalyticsAuditExportUsersSortGCDryRunAndChecklist(t *testing.T) {
+	const adminToken = "v13-super-secret-admin-token-for-testing-88888"
+	ctx := context.Background()
+	cfg := config.DefaultForEnv(config.EnvTest)
+	cfg.AdminToken = adminToken
+	cfg.SiteName = "FluentRead v1.3"
+	cfg.PublicURL = "https://cloud.example.com"
+	cfg.DocsURL = "https://fluentread.github.io/fluentread-cloud"
+	cfg.HomepageURL = "https://fluentread.app"
+	cfg.MaxUsers = 100
+	cfg.MaxTotalStorageBytes = 10 * 1024 * 1024
+	cfg.DBDSN = t.TempDir() + "/admin-v13.db"
+
+	st, err := sqlite.Open(ctx, cfg.DBDSN)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	m := mailer.NewStubMailer()
+	authSvc := service.NewAuthService(cfg, st, m)
+	vaultSvc := service.NewVaultService(cfg, st, authSvc)
+	srv := httpapi.NewServer(cfg, st, authSvc, vaultSvc, nil)
+	h := srv.Handler()
+	csrf := map[string]string{"X-Requested-With": "FluentRead-Admin"}
+
+	// 1. Public /api/status alias & security headers.
+	statusResp := doJSONReq(t, h, http.MethodGet, "/api/status", nil, nil, nil)
+	var statusBody map[string]any
+	_ = json.NewDecoder(statusResp.Body).Decode(&statusBody)
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/status, got %d", statusResp.StatusCode)
+	}
+	if statusBody["docs_url"] != cfg.DocsURL || statusBody["homepage_url"] != cfg.HomepageURL {
+		t.Fatalf("expected docs_url and homepage_url on /api/status, got %+v", statusBody)
+	}
+	if _, hasMailer := statusBody["mailer_mode"]; hasMailer {
+		t.Fatalf("/api/status must not expose mailer_mode")
+	}
+	if statusResp.Header.Get("Permissions-Policy") == "" || statusResp.Header.Get("X-Permitted-Cross-Domain-Policies") != "none" {
+		t.Fatalf("expected hardened security headers, got %+v", statusResp.Header)
+	}
+
+	// Admin login.
+	loginResp := doJSONReq(t, h, http.MethodPost, "/api/admin/login", map[string]string{"token": adminToken}, csrf, nil)
+	cookies := loginResp.Cookies()
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK || len(cookies) == 0 {
+		t.Fatalf("admin login failed: %d", loginResp.StatusCode)
+	}
+
+	// Seed 2 users with vaults & slot uploads (generating snapshots + daily_metrics).
+	loginUser := func(email string) (string, string) {
+		r1 := doJSONReq(t, h, http.MethodPost, "/v1/auth/otp/request", map[string]string{"email": email}, nil, nil)
+		r1.Body.Close()
+		sent, _ := m.LastFor(email)
+		r2 := doJSONReq(t, h, http.MethodPost, "/v1/auth/otp/verify", map[string]string{
+			"email": email, "code": sent.Code, "device_name": "Chrome", "platform": "chrome",
+		}, nil, nil)
+		var out struct {
+			User        struct{ ID string `json:"id"` } `json:"user"`
+			AccessToken string                         `json:"access_token"`
+		}
+		_ = json.NewDecoder(r2.Body).Decode(&out)
+		r2.Body.Close()
+		return out.User.ID, out.AccessToken
+	}
+
+	uid1, tok1 := loginUser("alpha@example.com")
+	uid2, tok2 := loginUser("beta@example.com")
+
+	initVault := func(tok, vid string) {
+		resp := doJSONReq(t, h, http.MethodPut, "/v1/vault/meta", map[string]any{
+			"format": "fluentread-vault-meta", "version": 1, "vault_id": vid, "vault_version": 1, "key_wrap_version": 1,
+			"kdf":         map[string]any{"alg": "pbkdf2-sha256", "iterations": 600000, "salt_b64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 32))},
+			"wrapped_vmk": map[string]any{"cipher": "AES-256-GCM", "iv_b64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 12)), "ciphertext_b64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 48))},
+		}, map[string]string{"Authorization": "Bearer " + tok, "If-None-Match": "*"}, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("init vault %s failed: %d", vid, resp.StatusCode)
+		}
+	}
+	putSlot := func(tok, vid, slot string, rev int, size int, ifMatch string) string {
+		headers := map[string]string{"Authorization": "Bearer " + tok, "X-Vault-Version": "1"}
+		if ifMatch == "" {
+			headers["If-None-Match"] = "*"
+		} else {
+			headers["If-Match"] = ifMatch
+		}
+		resp := doJSONReq(t, h, http.MethodPut, "/v1/vault/slots/"+slot, map[string]any{
+			"format": "fluentread-e2ee-slot", "version": 1, "vault_id": vid, "vault_version": 1,
+			"slot": slot, "schema_version": 1, "revision": rev, "encoding": "json",
+			"kdf_subkey": "hkdf-sha256", "kdf_info": "fluentread:slot:" + slot,
+			"hkdf_salt_b64":  base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x44}, 32)),
+			"cipher":         "AES-256-GCM",
+			"iv_b64":         base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x55}, 12)),
+			"ciphertext_b64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x66}, size)),
+		}, headers, nil)
+		etag := resp.Header.Get("ETag")
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			t.Fatalf("putSlot %s rev %d failed: %d", slot, rev, resp.StatusCode)
+		}
+		return etag
+	}
+
+	initVault(tok1, "vault_alpha_001")
+	initVault(tok2, "vault_beta_0001")
+	etag1 := putSlot(tok1, "vault_alpha_001", "settings", 1, 2048, "")
+	_ = putSlot(tok1, "vault_alpha_001", "settings", 2, 2048, etag1) // creates snapshot!
+	_ = putSlot(tok2, "vault_beta_0001", "settings", 1, 128, "")
+
+	// Suspend beta and seed a custom CSV-injection audit log + expired OTP for GC dry-run.
+	susp := doJSONReq(t, h, http.MethodPatch, "/api/admin/users/"+uid2+"/status", map[string]string{"status": "suspended"}, csrf, cookies)
+	susp.Body.Close()
+
+	_ = st.RecordAuditLog(ctx, domain.AuditLogEntry{
+		CreatedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		Actor:     "system",
+		Action:    "security_probe",
+		Target:    "=CMD|' /C calc'!A0",
+		Status:    "warn",
+		Detail:    "+SUM(1,2) formula test",
+		UserID:    uid1,
+	})
+	_ = st.CreateOTPChallenge(ctx, domain.OTPChallenge{
+		ID:          "expired-otp-1",
+		Email:       "old@example.com",
+		Purpose:     domain.OTPPurposeLogin,
+		CodeHash:    "deadbeef",
+		MaxAttempts: 5,
+		ExpiresAt:   time.Now().UTC().Add(-48 * time.Hour),
+		CreatedAt:   time.Now().UTC().Add(-49 * time.Hour),
+	})
+
+	// 2. Overview & standalone Analytics (7d and 30d).
+	ovResp := doJSONReq(t, h, http.MethodGet, "/api/admin/overview?days=7", nil, nil, cookies)
+	var ov struct {
+		Stats     domain.AdminOverviewStats `json:"stats"`
+		Analytics domain.AdminAnalytics     `json:"analytics"`
+	}
+	_ = json.NewDecoder(ovResp.Body).Decode(&ov)
+	ovResp.Body.Close()
+	if ovResp.StatusCode != http.StatusOK {
+		t.Fatalf("overview failed: %d", ovResp.StatusCode)
+	}
+	if len(ov.Analytics.Trends) != 7 || ov.Analytics.Days != 7 {
+		t.Fatalf("expected 7 trend points, got %d", len(ov.Analytics.Trends))
+	}
+	todayTrend := ov.Analytics.Trends[len(ov.Analytics.Trends)-1]
+	if todayTrend.NewUsers < 2 || todayTrend.Logins < 2 || todayTrend.SyncUploads < 3 {
+		t.Fatalf("unexpected today trend: %+v", todayTrend)
+	}
+	if ov.Stats.ActiveUsers24h < 2 || ov.Stats.TableRowCounts["users"] != 2 || ov.Stats.DBPageSize <= 0 {
+		t.Fatalf("unexpected enriched overview stats: %+v", ov.Stats)
+	}
+	if len(ov.Analytics.QuotaBuckets) != 5 {
+		t.Fatalf("expected 5 quota buckets, got %d", len(ov.Analytics.QuotaBuckets))
+	}
+	var bucketUsers int64
+	for _, b := range ov.Analytics.QuotaBuckets {
+		bucketUsers += b.UserCount
+	}
+	if bucketUsers != 2 {
+		t.Fatalf("expected quota buckets to sum to 2 users, got %d", bucketUsers)
+	}
+
+	anResp := doJSONReq(t, h, http.MethodGet, "/api/admin/analytics?days=30", nil, nil, cookies)
+	var an domain.AdminAnalytics
+	_ = json.NewDecoder(anResp.Body).Decode(&an)
+	anResp.Body.Close()
+	if anResp.StatusCode != http.StatusOK || len(an.Trends) != 30 {
+		t.Fatalf("expected 30d analytics, got status=%d len=%d", anResp.StatusCode, len(an.Trends))
+	}
+
+	// 3. Users sorting, status alias, pagination, has_more, and user detail recent_audit.
+	uAscResp := doJSONReq(t, h, http.MethodGet, "/api/admin/users?sort=storage_asc&limit=1&page=1", nil, nil, cookies)
+	var uList struct {
+		Users   []domain.AdminUserSummary `json:"users"`
+		Total   int64                     `json:"total"`
+		HasMore bool                      `json:"has_more"`
+		Sort    string                    `json:"sort"`
+	}
+	_ = json.NewDecoder(uAscResp.Body).Decode(&uList)
+	uAscResp.Body.Close()
+	if uList.Total != 2 || !uList.HasMore || uList.Sort != "storage_asc" || len(uList.Users) != 1 || uList.Users[0].ID != uid2 {
+		t.Fatalf("unexpected storage_asc user list: %+v", uList)
+	}
+	if uList.Users[0].LastActiveAt == nil {
+		t.Fatalf("expected last_active_at populated on user summary")
+	}
+
+	uSnapResp := doJSONReq(t, h, http.MethodGet, "/api/admin/users?sort=snapshots_desc", nil, nil, cookies)
+	var uSnap struct {
+		Users []domain.AdminUserSummary `json:"users"`
+	}
+	_ = json.NewDecoder(uSnapResp.Body).Decode(&uSnap)
+	uSnapResp.Body.Close()
+	if len(uSnap.Users) != 2 || uSnap.Users[0].ID != uid1 || uSnap.Users[0].SnapshotCount != 1 {
+		t.Fatalf("expected alpha first by snapshots_desc, got %+v", uSnap.Users)
+	}
+
+	uStatusResp := doJSONReq(t, h, http.MethodGet, "/api/admin/users?status=suspended", nil, nil, cookies)
+	var uSusp struct {
+		Users []domain.AdminUserSummary `json:"users"`
+	}
+	_ = json.NewDecoder(uStatusResp.Body).Decode(&uSusp)
+	uStatusResp.Body.Close()
+	if len(uSusp.Users) != 1 || uSusp.Users[0].ID != uid2 {
+		t.Fatalf("expected status=suspended alias to return beta, got %+v", uSusp.Users)
+	}
+
+	detailResp := doJSONReq(t, h, http.MethodGet, "/api/admin/users/"+uid1, nil, nil, cookies)
+	var detail domain.AdminUserDetail
+	_ = json.NewDecoder(detailResp.Body).Decode(&detail)
+	detailResp.Body.Close()
+	if detailResp.StatusCode != http.StatusOK || len(detail.RecentAudit) == 0 {
+		t.Fatalf("expected recent_audit in user detail, got status=%d audit_len=%d", detailResp.StatusCode, len(detail.RecentAudit))
+	}
+
+	// 4. Audit search, filters, summary, and CSV/JSON export with CSV injection protection.
+	auditResp := doJSONReq(t, h, http.MethodGet, "/api/admin/audit?q=formula&actor_type=system&status=warn", nil, nil, cookies)
+	var auditRes struct {
+		Entries []domain.AuditLogEntry `json:"entries"`
+		Total   int64                  `json:"total"`
+		HasMore bool                   `json:"has_more"`
+		Summary domain.AuditLogSummary `json:"summary"`
+	}
+	_ = json.NewDecoder(auditResp.Body).Decode(&auditRes)
+	auditResp.Body.Close()
+	if auditResp.StatusCode != http.StatusOK || auditRes.Total != 1 || len(auditRes.Entries) != 1 || auditRes.Entries[0].ActorType != "system" {
+		t.Fatalf("unexpected filtered audit result: %+v", auditRes)
+	}
+	if len(auditRes.Summary.AvailableActions) == 0 || auditRes.Summary.ByStatus["warn"] != 1 {
+		t.Fatalf("unexpected audit summary: %+v", auditRes.Summary)
+	}
+
+	csvResp := doJSONReq(t, h, http.MethodGet, "/api/admin/audit/export?format=csv&actor_type=system", nil, nil, cookies)
+	csvRecords, err := csv.NewReader(csvResp.Body).ReadAll()
+	csvResp.Body.Close()
+	if csvResp.StatusCode != http.StatusOK || err != nil || len(csvRecords) < 2 {
+		t.Fatalf("CSV export failed: status=%d err=%v rows=%d", csvResp.StatusCode, err, len(csvRecords))
+	}
+	// Verify formula injection neutralization on target (=CMD...) and detail (+SUM...).
+	if !strings.HasPrefix(csvRecords[1][4], "'=") || !strings.HasPrefix(csvRecords[1][6], "'+") {
+		t.Fatalf("CSV formula injection NOT neutralized: target=%q detail=%q", csvRecords[1][4], csvRecords[1][6])
+	}
+
+	jsonExpResp := doJSONReq(t, h, http.MethodGet, "/api/admin/audit/export?format=json&actor_type=system", nil, nil, cookies)
+	var jsonExp struct {
+		Count   int                    `json:"count"`
+		Entries []domain.AuditLogEntry `json:"entries"`
+	}
+	_ = json.NewDecoder(jsonExpResp.Body).Decode(&jsonExp)
+	jsonExpResp.Body.Close()
+	if jsonExpResp.StatusCode != http.StatusOK || jsonExp.Count != 1 {
+		t.Fatalf("JSON export failed: status=%d count=%d", jsonExpResp.StatusCode, jsonExp.Count)
+	}
+
+	// 5. Storage metrics, GC dry-run preview (does NOT delete), live GC (deletes & updates last_gc_at), checkpoint delta.
+	previewResp := doJSONReq(t, h, http.MethodPost, "/api/admin/gc?dry_run=true", nil, csrf, cookies)
+	var previewOut struct {
+		DryRun                bool  `json:"dry_run"`
+		TotalRows             int64 `json:"total_rows"`
+		EstimatedReclaimBytes int64 `json:"estimated_reclaim_bytes"`
+	}
+	_ = json.NewDecoder(previewResp.Body).Decode(&previewOut)
+	previewResp.Body.Close()
+	if previewResp.StatusCode != http.StatusOK || !previewOut.DryRun || previewOut.TotalRows < 1 || previewOut.EstimatedReclaimBytes <= 0 {
+		t.Fatalf("unexpected GC dry-run preview: status=%d out=%+v", previewResp.StatusCode, previewOut)
+	}
+
+	// Confirm dry-run did not delete the expired OTP.
+	preview2Resp := doJSONReq(t, h, http.MethodGet, "/api/admin/maintenance/gc/preview", nil, nil, cookies)
+	var preview2Out struct {
+		TotalRows int64 `json:"total_rows"`
+	}
+	_ = json.NewDecoder(preview2Resp.Body).Decode(&preview2Out)
+	preview2Resp.Body.Close()
+	if preview2Out.TotalRows != previewOut.TotalRows {
+		t.Fatalf("dry-run mutated database! before=%d after=%d", previewOut.TotalRows, preview2Out.TotalRows)
+	}
+
+	liveGCResp := doJSONReq(t, h, http.MethodPost, "/api/admin/maintenance/gc", nil, csrf, cookies)
+	var liveGCOut struct {
+		DryRun    bool  `json:"dry_run"`
+		TotalRows int64 `json:"total_rows"`
+	}
+	_ = json.NewDecoder(liveGCResp.Body).Decode(&liveGCOut)
+	liveGCResp.Body.Close()
+	if liveGCResp.StatusCode != http.StatusOK || liveGCOut.DryRun || liveGCOut.TotalRows < 1 {
+		t.Fatalf("unexpected live GC response: status=%d out=%+v", liveGCResp.StatusCode, liveGCOut)
+	}
+
+	cpResp := doJSONReq(t, h, http.MethodPost, "/api/admin/maintenance/checkpoint", nil, csrf, cookies)
+	var cpOut struct {
+		Before domain.DBSizeStats `json:"before"`
+		After  domain.DBSizeStats `json:"after"`
+		RanAt  string             `json:"ran_at"`
+	}
+	_ = json.NewDecoder(cpResp.Body).Decode(&cpOut)
+	cpResp.Body.Close()
+	if cpResp.StatusCode != http.StatusOK || cpOut.After.PageSize <= 0 || cpOut.RanAt == "" {
+		t.Fatalf("unexpected checkpoint response: status=%d out=%+v", cpResp.StatusCode, cpOut)
+	}
+
+	storResp := doJSONReq(t, h, http.MethodGet, "/api/admin/storage", nil, nil, cookies)
+	var stor domain.AdminStorageStats
+	_ = json.NewDecoder(storResp.Body).Decode(&stor)
+	storResp.Body.Close()
+	if storResp.StatusCode != http.StatusOK || stor.SQLite.PageSize <= 0 || stor.TableRowCounts["users"] != 2 || stor.Maintenance.LastGCAt == nil || stor.Maintenance.LastCheckpointAt == nil {
+		t.Fatalf("unexpected storage stats: status=%d stor=%+v", storResp.StatusCode, stor)
+	}
+
+	// 6. Config security checklist.
+	cfgResp := doJSONReq(t, h, http.MethodGet, "/api/admin/config", nil, nil, cookies)
+	var cfgOut struct {
+		Runtime   map[string]any             `json:"runtime"`
+		Checklist []domain.SecurityCheckItem `json:"checklist"`
+	}
+	_ = json.NewDecoder(cfgResp.Body).Decode(&cfgOut)
+	cfgResp.Body.Close()
+	if cfgResp.StatusCode != http.StatusOK || len(cfgOut.Checklist) != 10 || cfgOut.Runtime["docs_url"] != cfg.DocsURL {
+		t.Fatalf("unexpected config checklist: status=%d len=%d runtime=%+v", cfgResp.StatusCode, len(cfgOut.Checklist), cfgOut.Runtime)
+	}
+
+	// 7. Mailer test latency + diagnostics (success and failure paths).
+	mailOK := doJSONReq(t, h, http.MethodPost, "/api/admin/mailer/test", map[string]string{"email": "ops@example.com"}, csrf, cookies)
+	var mailOKOut map[string]any
+	_ = json.NewDecoder(mailOK.Body).Decode(&mailOKOut)
+	mailOK.Body.Close()
+	if mailOK.StatusCode != http.StatusOK || mailOKOut["diagnostics"] == nil || mailOKOut["tested_at"] == nil {
+		t.Fatalf("expected mailer test diagnostics, got status=%d out=%+v", mailOK.StatusCode, mailOKOut)
+	}
+
+	m.FailNext = errors.New("smtp dial 127.0.0.1:587: connection refused")
+	mailFail := doJSONReq(t, h, http.MethodPost, "/api/admin/mailer/test", map[string]string{"email": "ops@example.com"}, csrf, cookies)
+	var mailFailOut struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(mailFail.Body).Decode(&mailFailOut)
+	mailFail.Body.Close()
+	if mailFail.StatusCode != http.StatusBadGateway || mailFailOut.Error.Code != "MAILER_DELIVERY_FAILED" || mailFailOut.Error.Details["diagnostics"] == nil {
+		t.Fatalf("expected 502 mailer diagnostics, got status=%d out=%+v", mailFail.StatusCode, mailFailOut)
+	}
+
+	// 8. Checklist distinguishes plain-HTTP PUBLIC_URL vs unset PUBLIC_URL.
+	httpCfg := config.DefaultForEnv(config.EnvTest)
+	httpCfg.AdminToken = adminToken
+	httpCfg.PublicURL = "http://127.0.0.1:8787"
+	httpSrv := httpapi.NewServer(httpCfg, st, authSvc, vaultSvc, nil)
+	httpH := httpSrv.Handler()
+	httpLogin := doJSONReq(t, httpH, http.MethodPost, "/api/admin/login", map[string]string{"token": adminToken}, csrf, nil)
+	httpCookies := httpLogin.Cookies()
+	httpLogin.Body.Close()
+	httpCfgResp := doJSONReq(t, httpH, http.MethodGet, "/api/admin/config", nil, nil, httpCookies)
+	var httpCfgOut struct {
+		Checklist []domain.SecurityCheckItem `json:"checklist"`
+	}
+	_ = json.NewDecoder(httpCfgResp.Body).Decode(&httpCfgOut)
+	httpCfgResp.Body.Close()
+	var httpsCheck *domain.SecurityCheckItem
+	for i := range httpCfgOut.Checklist {
+		if httpCfgOut.Checklist[i].ID == "https_public_url" {
+			httpsCheck = &httpCfgOut.Checklist[i]
+			break
+		}
+	}
+	if httpsCheck == nil || httpsCheck.Status != "warn" || httpsCheck.Value != httpCfg.PublicURL || !strings.Contains(httpsCheck.Detail, "plain HTTP") || strings.Contains(httpsCheck.Detail, "unset") {
+		t.Fatalf("expected plain-HTTP PUBLIC_URL checklist warning (not unset), got %+v", httpsCheck)
 	}
 }

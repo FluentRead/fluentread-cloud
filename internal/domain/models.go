@@ -218,28 +218,59 @@ type AuditLogEntry struct {
 	ID        int64  `json:"id"`
 	CreatedAt string `json:"created_at"`
 	Actor     string `json:"actor"`
+	ActorType string `json:"actor_type"`
 	Action    string `json:"action"`
 	Target    string `json:"target"`
 	Status    string `json:"status"`
 	Detail    string `json:"detail"`
+	UserID    string `json:"-"`
+}
+
+type AuditLogFilter struct {
+	Query     string
+	ActorType string
+	Action    string
+	Status    string
+	From      string
+	To        string
+	Limit     int
+	Offset    int
+}
+
+type AuditActionCount struct {
+	Action string `json:"action"`
+	Count  int64  `json:"count"`
+}
+
+type AuditLogSummary struct {
+	TotalFiltered    int64              `json:"total_filtered"`
+	ByStatus         map[string]int64   `json:"by_status"`
+	TopActions       []AuditActionCount `json:"top_actions"`
+	AvailableActions []string           `json:"available_actions"`
 }
 
 type AdminTopConsumer struct {
-	UserID       string `json:"user_id"`
-	Email        string `json:"email"`
-	TotalBytes   int64  `json:"total_bytes"`
-	QuotaBytes   int64  `json:"quota_bytes"`
-	SlotCount    int    `json:"slot_count"`
-	SnapshotCnt  int    `json:"snapshot_count"`
-	VaultVersion int    `json:"vault_version"`
+	UserID         string  `json:"user_id"`
+	Email          string  `json:"email"`
+	TotalBytes     int64   `json:"total_bytes"`
+	QuotaBytes     int64   `json:"quota_bytes"`
+	UtilizationPct float64 `json:"utilization_pct"`
+	Status         string  `json:"status"`
+	SlotCount      int     `json:"slot_count"`
+	SnapshotCnt    int     `json:"snapshot_count"`
+	VaultVersion   int     `json:"vault_version"`
 }
 
 type DBSizeStats struct {
-	MainBytes     int64 `json:"db_main_bytes"`
-	WalBytes      int64 `json:"db_wal_bytes"`
-	ShmBytes      int64 `json:"db_shm_bytes"`
-	FileBytes     int64 `json:"db_file_bytes"`
-	FreelistBytes int64 `json:"db_freelist_bytes"`
+	MainBytes     int64  `json:"db_main_bytes"`
+	WalBytes      int64  `json:"db_wal_bytes"`
+	ShmBytes      int64  `json:"db_shm_bytes"`
+	FileBytes     int64  `json:"db_file_bytes"`
+	FreelistBytes int64  `json:"db_freelist_bytes"`
+	PageSize      int64  `json:"db_page_size"`
+	PageCount     int64  `json:"db_page_count"`
+	FreelistCount int64  `json:"db_freelist_count"`
+	JournalMode   string `json:"journal_mode,omitempty"`
 }
 
 type AdminOverviewStats struct {
@@ -247,40 +278,96 @@ type AdminOverviewStats struct {
 	SuspendedUsers       int64              `json:"suspended_users"`
 	InitializedVaults    int64              `json:"initialized_vaults"`
 	ActiveSessions       int64              `json:"active_sessions"`
+	ActiveUsers24h       int64              `json:"active_users_24h"`
+	ActiveUsers7d        int64              `json:"active_users_7d"`
+	ActiveUsers30d       int64              `json:"active_users_30d"`
 	TotalActiveBytes     int64              `json:"total_active_bytes"`
 	TotalSnapBytes       int64              `json:"total_snapshot_bytes"`
 	TotalStorageBytes    int64              `json:"total_storage_bytes"`
 	TotalSlots           int64              `json:"total_slots"`
 	TotalSnapshots       int64              `json:"total_snapshots"`
 	SyncsLast24h         int64              `json:"syncs_last_24h"`
+	AuditEvents24h       int64              `json:"audit_events_24h"`
+	AuditErrors24h       int64              `json:"audit_errors_24h"`
 	DBFileBytes          int64              `json:"db_file_bytes"`
 	DBMainBytes          int64              `json:"db_main_bytes"`
 	DBWalBytes           int64              `json:"db_wal_bytes"`
 	DBShmBytes           int64              `json:"db_shm_bytes"`
 	DBFreelistBytes      int64              `json:"db_freelist_bytes"`
+	DBPageSize           int64              `json:"db_page_size"`
+	DBPageCount          int64              `json:"db_page_count"`
+	DBFreelistCount      int64              `json:"db_freelist_count"`
+	TableRowCounts       map[string]int64   `json:"table_row_counts"`
+	LastGCAt             *string            `json:"last_gc_at"`
+	LastCheckpointAt     *string            `json:"last_checkpoint_at"`
+	LastBackupAt         *string            `json:"last_backup_at"`
 	MaxUsers             int                `json:"max_users"`
 	MaxTotalStorageBytes int64              `json:"max_total_storage_bytes"`
 	TopConsumers         []AdminTopConsumer `json:"top_consumers"`
 }
 
+type AdminActiveUsers struct {
+	D1  int64 `json:"d1"`
+	D7  int64 `json:"d7"`
+	D30 int64 `json:"d30"`
+}
+
+type AdminTrendPoint struct {
+	Date        string `json:"date"`
+	NewUsers    int64  `json:"new_users"`
+	Logins      int64  `json:"logins"`
+	SyncUploads int64  `json:"sync_uploads"`
+	AuditOK     int64  `json:"audit_ok"`
+	AuditWarn   int64  `json:"audit_warn"`
+	AuditError  int64  `json:"audit_error"`
+}
+
+type AdminQuotaBucket struct {
+	Bucket     string `json:"bucket"`
+	MinPct     int    `json:"min_pct"`
+	MaxPct     int    `json:"max_pct"`
+	UserCount  int64  `json:"user_count"`
+	TotalBytes int64  `json:"total_bytes"`
+}
+
+type AdminAuditWindowSummary struct {
+	Total        int64              `json:"total"`
+	OK           int64              `json:"ok"`
+	Warn         int64              `json:"warn"`
+	Error        int64              `json:"error"`
+	ErrorRatePct float64            `json:"error_rate_pct"`
+	TopActions   []AuditActionCount `json:"top_actions"`
+}
+
+type AdminAnalytics struct {
+	Days               int                     `json:"days"`
+	GeneratedAt        string                  `json:"generated_at"`
+	ActiveUsers        AdminActiveUsers        `json:"active_users"`
+	Trends             []AdminTrendPoint       `json:"trends"`
+	QuotaBuckets       []AdminQuotaBucket      `json:"quota_buckets"`
+	AuditSummaryWindow AdminAuditWindowSummary `json:"audit_summary_window"`
+}
+
 type AdminUserSummary struct {
-	ID               string  `json:"id"`
-	Email            string  `json:"email"`
-	Status           string  `json:"status"`
-	DisabledAt       *string `json:"disabled_at"`
-	CreatedAt        string  `json:"created_at"`
-	UpdatedAt        string  `json:"updated_at"`
-	VaultInitialized bool    `json:"vault_initialized"`
-	VaultVersion     int     `json:"vault_version"`
-	ActiveBytes      int64   `json:"active_bytes"`
-	SnapshotBytes    int64   `json:"snapshot_bytes"`
-	TotalBytes       int64   `json:"total_bytes"`
-	EffectiveQuota   int64   `json:"effective_quota_bytes"`
-	CustomQuotaBytes *int64  `json:"custom_quota_bytes"`
-	SlotCount        int     `json:"slot_count"`
-	SnapshotCount    int     `json:"snapshot_count"`
-	ActiveSessions   int     `json:"active_sessions"`
-	LastSyncAt       *string `json:"last_sync_at"`
+	ID                  string  `json:"id"`
+	Email               string  `json:"email"`
+	Status              string  `json:"status"`
+	DisabledAt          *string `json:"disabled_at"`
+	CreatedAt           string  `json:"created_at"`
+	UpdatedAt           string  `json:"updated_at"`
+	VaultInitialized    bool    `json:"vault_initialized"`
+	VaultVersion        int     `json:"vault_version"`
+	ActiveBytes         int64   `json:"active_bytes"`
+	SnapshotBytes       int64   `json:"snapshot_bytes"`
+	TotalBytes          int64   `json:"total_bytes"`
+	EffectiveQuota      int64   `json:"effective_quota_bytes"`
+	CustomQuotaBytes    *int64  `json:"custom_quota_bytes"`
+	QuotaUtilizationPct float64 `json:"quota_utilization_pct"`
+	SlotCount           int     `json:"slot_count"`
+	SnapshotCount       int     `json:"snapshot_count"`
+	ActiveSessions      int     `json:"active_sessions"`
+	LastSyncAt          *string `json:"last_sync_at"`
+	LastActiveAt        *string `json:"last_active_at"`
 }
 
 type AdminSnapshotMeta struct {
@@ -303,6 +390,7 @@ type AdminUserDetail struct {
 	Slots          []SlotSummary       `json:"slots"`
 	Snapshots      []AdminSnapshotMeta `json:"snapshots"`
 	Sessions       []SessionInfo       `json:"sessions"`
+	RecentAudit    []AuditLogEntry     `json:"recent_audit"`
 }
 
 type AdminSlotStorageBreakdown struct {
@@ -318,7 +406,27 @@ type AdminReclaimableCounts struct {
 	ExpiredSessions        int64 `json:"expired_sessions"`
 	ExpiredRefreshTokens   int64 `json:"expired_refresh_tokens"`
 	ExpiredIdempotencyKeys int64 `json:"expired_idempotency_keys"`
+	ExpiredGraceTokens     int64 `json:"expired_grace_tokens"`
+	ExpiredAdminRevoked    int64 `json:"expired_admin_revoked"`
 	OldAuditLogs           int64 `json:"old_audit_logs"`
+	TotalRows              int64 `json:"total_rows"`
+	EstimatedReclaimBytes  int64 `json:"estimated_reclaim_bytes"`
+}
+
+type AdminSQLiteMetrics struct {
+	JournalMode   string `json:"journal_mode"`
+	PageSize      int64  `json:"page_size"`
+	PageCount     int64  `json:"page_count"`
+	FreelistCount int64  `json:"freelist_count"`
+	SecureDelete  bool   `json:"secure_delete"`
+	FileBacked    bool   `json:"file_backed"`
+}
+
+type AdminMaintenanceMeta struct {
+	LastGCAt             *string `json:"last_gc_at"`
+	LastCheckpointAt     *string `json:"last_checkpoint_at"`
+	LastBackupAt         *string `json:"last_backup_at"`
+	EstimatedBackupBytes int64   `json:"estimated_backup_bytes"`
 }
 
 type AdminStorageStats struct {
@@ -335,4 +443,15 @@ type AdminStorageStats struct {
 	TotalSnapshots       int64                       `json:"total_snapshots"`
 	BySlot               []AdminSlotStorageBreakdown `json:"by_slot"`
 	Reclaimable          AdminReclaimableCounts      `json:"reclaimable"`
+	SQLite               AdminSQLiteMetrics          `json:"sqlite"`
+	TableRowCounts       map[string]int64            `json:"table_row_counts"`
+	Maintenance          AdminMaintenanceMeta        `json:"maintenance"`
+}
+
+type SecurityCheckItem struct {
+	ID       string `json:"id"`
+	Category string `json:"category"`
+	Status   string `json:"status"` // pass | warn | fail
+	Detail   string `json:"detail"`
+	Value    string `json:"value"`
 }

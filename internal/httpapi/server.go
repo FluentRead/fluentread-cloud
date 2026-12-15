@@ -143,14 +143,16 @@ func NewServer(cfg config.Config, st store.Store, authSvc *service.AuthService, 
 	mux.HandleFunc("DELETE /v1/vault/slots/{slot}", s.withBearerAuth(s.handleDeleteSlot, true))
 	mux.HandleFunc("GET /v1/vault/quota", s.withBearerAuth(s.handleGetQuota, true))
 
-	// Public portal info
+	// Public portal info & status alias
 	mux.HandleFunc("GET /api/public/info", s.withReadyzIPRateLimit(s.handlePublicInfo))
+	mux.HandleFunc("GET /api/status", s.withReadyzIPRateLimit(s.handlePublicInfo))
 
 	// Admin console endpoints (disabled unless ADMIN_TOKEN env var is set)
 	mux.HandleFunc("GET /api/admin/session", s.handleAdminSession)
 	mux.HandleFunc("POST /api/admin/login", s.handleAdminLogin)
 	mux.HandleFunc("POST /api/admin/logout", s.handleAdminLogout)
 	mux.HandleFunc("GET /api/admin/overview", s.withAdminAuth(s.handleAdminOverview, false))
+	mux.HandleFunc("GET /api/admin/analytics", s.withAdminAuth(s.handleAdminAnalytics, false))
 	mux.HandleFunc("GET /api/admin/users", s.withAdminAuth(s.handleAdminListUsers, false))
 	mux.HandleFunc("GET /api/admin/users/{id}", s.withAdminAuth(s.handleAdminGetUser, false))
 	mux.HandleFunc("PATCH /api/admin/users/{id}/quota", s.withAdminAuth(s.handleAdminUpdateUserQuota, true))
@@ -160,10 +162,13 @@ func NewServer(cfg config.Config, st store.Store, authSvc *service.AuthService, 
 	mux.HandleFunc("POST /api/admin/users/{id}/reset-vault", s.withAdminAuth(s.handleAdminResetUserVault, true))
 	mux.HandleFunc("DELETE /api/admin/users/{id}", s.withAdminAuth(s.handleAdminDeleteUser, true))
 	mux.HandleFunc("GET /api/admin/storage", s.withAdminAuth(s.handleAdminStorage, false))
+	mux.HandleFunc("GET /api/admin/maintenance/gc/preview", s.withAdminAuth(s.handleAdminPreviewGC, false))
 	mux.HandleFunc("POST /api/admin/maintenance/gc", s.withAdminAuth(s.handleAdminRunGC, true))
+	mux.HandleFunc("POST /api/admin/gc", s.withAdminAuth(s.handleAdminRunGC, true))
 	mux.HandleFunc("POST /api/admin/maintenance/checkpoint", s.withAdminAuth(s.handleAdminCheckpointWAL, true))
 	mux.HandleFunc("GET /api/admin/maintenance/backup", s.withAdminAuth(s.handleAdminBackupDB, false))
 	mux.HandleFunc("GET /api/admin/audit", s.withAdminAuth(s.handleAdminAuditLogs, false))
+	mux.HandleFunc("GET /api/admin/audit/export", s.withAdminAuth(s.handleAdminAuditExport, false))
 	mux.HandleFunc("GET /api/admin/config", s.withAdminAuth(s.handleAdminConfig, false))
 	mux.HandleFunc("POST /api/admin/mailer/test", s.withAdminAuth(s.handleAdminMailerTest, true))
 

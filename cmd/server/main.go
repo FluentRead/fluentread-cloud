@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"fluentread-cloud/internal/config"
+	"fluentread-cloud/internal/domain"
 	"fluentread-cloud/internal/httpapi"
 	"fluentread-cloud/internal/mailer"
 	"fluentread-cloud/internal/service"
@@ -154,16 +155,26 @@ func runJanitor(ctx context.Context, st store.Store, interval time.Duration, log
 			}
 			return
 		}
-		if logger != nil && (stats.OTPChallengesDeleted > 0 || stats.SessionsDeleted > 0 || stats.RefreshTokensDeleted > 0 || stats.IdempotencyKeysDeleted > 0 || stats.GraceTokensScrubbed > 0 || stats.AuditLogsDeleted > 0 || stats.AdminRevokedDeleted > 0) {
-			logger.Info("gc_janitor_purged",
-				slog.Int64("otp_challenges", stats.OTPChallengesDeleted),
-				slog.Int64("sessions", stats.SessionsDeleted),
-				slog.Int64("refresh_tokens", stats.RefreshTokensDeleted),
-				slog.Int64("idempotency_keys", stats.IdempotencyKeysDeleted),
-				slog.Int64("grace_scrubbed", stats.GraceTokensScrubbed),
-				slog.Int64("audit_logs", stats.AuditLogsDeleted),
-				slog.Int64("admin_revoked", stats.AdminRevokedDeleted),
-			)
+		totalPurged := stats.OTPChallengesDeleted + stats.SessionsDeleted + stats.RefreshTokensDeleted + stats.IdempotencyKeysDeleted + stats.GraceTokensScrubbed + stats.AuditLogsDeleted + stats.AdminRevokedDeleted
+		if totalPurged > 0 {
+			_ = st.RecordAuditLog(passCtx, domain.AuditLogEntry{
+				Actor:  "system",
+				Action: "system_gc_run",
+				Target: "sqlite",
+				Status: "ok",
+				Detail: fmt.Sprintf("janitor reclaimed %d expired rows", totalPurged),
+			})
+			if logger != nil {
+				logger.Info("gc_janitor_purged",
+					slog.Int64("otp_challenges", stats.OTPChallengesDeleted),
+					slog.Int64("sessions", stats.SessionsDeleted),
+					slog.Int64("refresh_tokens", stats.RefreshTokensDeleted),
+					slog.Int64("idempotency_keys", stats.IdempotencyKeysDeleted),
+					slog.Int64("grace_scrubbed", stats.GraceTokensScrubbed),
+					slog.Int64("audit_logs", stats.AuditLogsDeleted),
+					slog.Int64("admin_revoked", stats.AdminRevokedDeleted),
+				)
+			}
 		}
 	}
 

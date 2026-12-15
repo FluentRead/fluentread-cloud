@@ -179,6 +179,7 @@ func ensureSchemaUpgrades(ctx context.Context, db *sql.DB) error {
 		{"idempotency_keys", "expires_at", `ALTER TABLE idempotency_keys ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`},
 		{"users", "quota_bytes_override", `ALTER TABLE users ADD COLUMN quota_bytes_override INTEGER`},
 		{"users", "disabled_at", `ALTER TABLE users ADD COLUMN disabled_at TEXT`},
+		{"audit_logs", "user_id", `ALTER TABLE audit_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT ''`},
 	}
 
 	for _, u := range upgrades {
@@ -198,21 +199,38 @@ func ensureSchemaUpgrades(ctx context.Context, db *sql.DB) error {
 			sid TEXT PRIMARY KEY,
 			expires_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS daily_metrics (
+			day TEXT NOT NULL,
+			metric TEXT NOT NULL,
+			count INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (day, metric)
+		)`,
+		`CREATE TABLE IF NOT EXISTS system_meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
 		`CREATE INDEX IF NOT EXISTS idx_admin_revoked_sessions_expires ON admin_revoked_sessions (expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_users_created_at ON users (created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_users_disabled_at ON users (disabled_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_blobs_updated_at ON vault_blobs (updated_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_blobs_slot_size ON vault_blobs (slot, byte_size)`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_blobs_user_summary ON vault_blobs (user_id, slot, revision, etag, byte_size, updated_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_snapshots_slot_size ON vault_snapshots (slot, byte_size)`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_snapshots_user_id_size ON vault_snapshots (user_id, id, byte_size)`,
+		`CREATE INDEX IF NOT EXISTS idx_vault_snapshots_created_at ON vault_snapshots (created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id ON refresh_tokens (user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens (expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_revoked ON refresh_tokens (revoked_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_revoked ON sessions (revoked_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions (created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_last_used_at ON sessions (last_used_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_otp_challenges_expires ON otp_challenges (expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_action_id ON audit_logs (action, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_status_id ON audit_logs (status, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id ON audit_logs (actor, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_logs_user_id ON audit_logs (user_id, id DESC)`,
 	}
 	for _, stmt := range ddlStatements {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -1696,9 +1714,17 @@ func (s *SQLiteStore) PutSlot(ctx context.Context, p store.PutSlotParams) (store
 			}
 		}
 
-		// 8. Persist updated usage_quotas.
+		// 8. Persist updated usage_quotas & daily sync upload metric.
 		if err := updateUsageQuotasTx(ctx, tx, p.UserID, activeBytes, snapshotBytes, slotCount, snapshotCount, nowStr); err != nil {
 			return fmt.Errorf("update usage_quotas: %w", err)
+		}
+		dayKey := p.Now.UTC().Format("2006-01-02")
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO daily_metrics (day, metric, count) VALUES (?, 'sync_uploads', 1)
+			 ON CONFLICT(day, metric) DO UPDATE SET count = count + 1`,
+			dayKey,
+		); err != nil {
+			return fmt.Errorf("increment daily sync metric: %w", err)
 		}
 
 		resp := domain.SlotPutResponse{
@@ -1953,6 +1979,21 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (store.Pu
 			return fmt.Errorf("purge admin_revoked_sessions: %w", err)
 		}
 		stats.AdminRevokedDeleted, _ = res.RowsAffected()
+
+		// 8. Prune daily_metrics older than 90 days (keeps analytics table tiny).
+		cutoff90dDay := now.UTC().AddDate(0, 0, -90).Format("2006-01-02")
+		if _, err := tx.ExecContext(ctx, `DELETE FROM daily_metrics WHERE day < ?`, cutoff90dDay); err != nil {
+			return fmt.Errorf("prune daily_metrics: %w", err)
+		}
+
+		// Record last GC timestamp in system_meta.
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO system_meta (key, value, updated_at) VALUES ('last_gc_at', ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			now.UTC().Format(time.RFC3339), nowStr,
+		); err != nil {
+			return fmt.Errorf("record last_gc_at: %w", err)
+		}
 
 		return nil
 	})

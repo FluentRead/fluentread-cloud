@@ -46,9 +46,9 @@ func (s *Server) handlePutVaultMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.StatusCode == http.StatusCreated {
-		s.recordAudit(r, "user", "vault_init", principal.UserID, "ok", "vault initialized")
+		s.recordAuditForUser(r, "user", "vault_init", principal.UserID, principal.UserID, "ok", "vault initialized")
 	} else {
-		s.recordAudit(r, "user", "key_rewrap", principal.UserID, "ok", "passphrase key wrap rotated")
+		s.recordAuditForUser(r, "user", "key_rewrap", principal.UserID, principal.UserID, "ok", "passphrase key wrap rotated")
 	}
 	w.Header().Set("ETag", res.ETag)
 	writeJSON(w, res.StatusCode, res.Meta)
@@ -73,7 +73,7 @@ func (s *Server) handleResetVault(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.recordAudit(r, "user", "vault_reset", principal.UserID, "ok", "vault reset via step-up otp")
+	s.recordAuditForUser(r, "user", "vault_reset", principal.UserID, principal.UserID, "ok", "vault reset via step-up otp")
 	writeJSON(w, http.StatusOK, map[string]int{
 		"next_vault_version": nextVV,
 	})
