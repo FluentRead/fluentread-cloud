@@ -28,7 +28,6 @@ export function setUnauthorizedHandler(fn: UnauthorizedHandler | null) {
   unauthorizedHandler = fn;
 }
 
-// Reactive site name hydrated from public info / admin endpoints.
 export const siteName = ref('FluentRead Cloud');
 let siteNameHydrated = false;
 
@@ -122,6 +121,16 @@ export interface AdminSession {
   admin_enabled: boolean;
   authenticated: boolean;
   expires_at?: string;
+}
+
+export interface AdminActiveSession {
+  id: string;
+  is_current: boolean;
+  ip: string;
+  user_agent: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
 }
 
 export interface AdminTopConsumer {
@@ -265,29 +274,41 @@ export interface AuditLogEntry {
   detail: string;
 }
 
+export interface AdminSlotEnvelope {
+  slot: string;
+  vault_version?: number;
+  schema_version?: number;
+  revision: number;
+  etag: string;
+  byte_size: number;
+  sha256_prefix?: string;
+  cipher_fingerprint?: string;
+  is_opaque_ciphertext?: boolean;
+  updated_at: string;
+}
+
+export interface AdminSnapshotEnvelope {
+  id: number;
+  slot: string;
+  vault_version: number;
+  schema_version?: number;
+  revision: number;
+  etag: string;
+  byte_size: number;
+  sha256_prefix: string;
+  cipher_fingerprint?: string;
+  is_opaque_ciphertext?: boolean;
+  created_at: string;
+}
+
 export interface AdminUserDetail {
   user: AdminUserSummary;
   vault_id: string;
   key_wrap_version: number;
   kdf_alg: string;
   kdf_iterations: number;
-  slots: Array<{
-    slot: string;
-    revision: number;
-    etag: string;
-    byte_size: number;
-    updated_at: string;
-  }>;
-  snapshots: Array<{
-    id: number;
-    slot: string;
-    vault_version: number;
-    revision: number;
-    etag: string;
-    byte_size: number;
-    sha256_prefix: string;
-    created_at: string;
-  }>;
+  slots: AdminSlotEnvelope[];
+  snapshots: AdminSnapshotEnvelope[];
   sessions: Array<{
     id: string;
     device_name: string;
@@ -426,6 +447,8 @@ export interface AdminConfigSnapshot {
   runtime: {
     env: string;
     version: string;
+    go_version?: string;
+    uptime_sec?: number;
     site_name: string;
     public_url: string;
     docs_url?: string;
@@ -532,6 +555,15 @@ export const api = {
       body: JSON.stringify({ token }),
     }),
   logout: () => request<void>('/api/admin/logout', { method: 'POST' }),
+  listAdminSessions: (signal?: AbortSignal) =>
+    request<{ sessions: AdminActiveSession[]; total: number }>('/api/admin/sessions', { signal }),
+  revokeAdminSession: (id: string) =>
+    request<void>(`/api/admin/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  revokeOtherAdminSessions: (includeCurrent = false) =>
+    request<{ revoked_count: number; include_current: boolean }>(
+      `/api/admin/sessions${includeCurrent ? '?include_current=true' : ''}`,
+      { method: 'DELETE' },
+    ),
   getOverview: async (days: AnalyticsWindowDays = 14, signal?: AbortSignal) => {
     const res = await request<AdminOverview>(`/api/admin/overview?days=${days}`, { signal });
     updateSiteName(res.runtime?.site_name);
@@ -575,12 +607,12 @@ export const api = {
         body: JSON.stringify({ quota_bytes: quotaBytes }),
       },
     ),
-  updateUserStatus: (id: string, status: UserStatus) =>
+  updateUserStatus: (id: string, status: UserStatus, reason?: string) =>
     request<{ user_id: string; status: UserStatus; disabled_at: string | null }>(
       `/api/admin/users/${encodeURIComponent(id)}/status`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ status }),
+        body: JSON.stringify(reason?.trim() ? { status, reason: reason.trim() } : { status }),
       },
     ),
   revokeUserSession: (id: string, sessionId: string) =>
@@ -588,21 +620,31 @@ export const api = {
       `/api/admin/users/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}`,
       { method: 'DELETE' },
     ),
-  revokeUserSessions: (id: string) =>
+  revokeUserSessions: (id: string, reason?: string) =>
     request<{ user_id: string; revoked: boolean }>(
       `/api/admin/users/${encodeURIComponent(id)}/revoke-sessions`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        body: reason?.trim() ? JSON.stringify({ reason: reason.trim() }) : undefined,
+      },
     ),
-  resetUserVault: (id: string, confirmEmail: string) =>
+  resetUserVault: (id: string, confirmEmail: string, reason?: string) =>
     request<{ user_id: string; reset: boolean; next_vault_version: number }>(
       `/api/admin/users/${encodeURIComponent(id)}/reset-vault`,
       {
         method: 'POST',
-        body: JSON.stringify({ confirm_email: confirmEmail }),
+        body: JSON.stringify(
+          reason?.trim()
+            ? { confirm_email: confirmEmail, reason: reason.trim() }
+            : { confirm_email: confirmEmail },
+        ),
       },
     ),
-  deleteUser: (id: string) =>
-    request<void>(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteUser: (id: string, reason?: string) =>
+    request<void>(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: reason?.trim() ? JSON.stringify({ reason: reason.trim() }) : undefined,
+    }),
   getStorage: (signal?: AbortSignal) => request<AdminStorageStats>('/api/admin/storage', { signal }),
   previewGC: (signal?: AbortSignal) =>
     request<GCPreviewResult>('/api/admin/maintenance/gc/preview', { signal }),

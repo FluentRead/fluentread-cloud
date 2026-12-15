@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { AlertCircle, ArrowLeft, Check, Copy, Eye, EyeOff, Lock, ShieldCheck, ShieldOff } from 'lucide-vue-next';
 import BrandMark from '@/components/BrandMark.vue';
+import FrIcon from '@/components/FrIcon.vue';
 import SkeletonBlock from '@/components/SkeletonBlock.vue';
 import TopUtilities from '@/components/TopUtilities.vue';
 import { ApiError, api, siteName } from '@/lib/api';
@@ -94,30 +94,25 @@ async function handleSubmit() {
 
 <template>
   <div class="flex min-h-screen flex-col" style="background: var(--fr-canvas); color: var(--fr-ink)">
-    <header class="mx-auto flex h-16 w-full max-w-5xl items-center justify-between px-4 sm:px-6">
+    <header class="mx-auto flex h-15 w-full max-w-4xl items-center justify-between px-4 sm:px-6">
       <router-link
         to="/"
-        class="fr-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium no-underline"
+        class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium no-underline"
       >
-        <ArrowLeft class="h-3.5 w-3.5" style="color: var(--fr-muted)" />
+        <FrIcon name="arrow-left" :size="14" style="color: var(--fr-muted)" />
         <span>{{ t('backToPortal') }}</span>
       </router-link>
       <TopUtilities />
     </header>
 
     <main class="flex flex-1 items-center justify-center px-4 pb-16">
-      <div class="fr-card relative w-full max-w-md overflow-hidden p-6 sm:p-8" style="box-shadow: var(--fr-shadow-md)">
-        <div
-          class="pointer-events-none absolute inset-x-0 top-0 h-1"
-          style="background: var(--fr-brand-gradient)"
-        />
-
+      <div class="fr-card w-full max-w-sm p-6" style="box-shadow: var(--fr-shadow-md)">
         <div class="flex flex-col items-center text-center">
           <BrandMark size="lg" />
-          <div class="mt-3 text-xs font-medium" style="color: var(--fr-brand-on-soft)">
+          <div class="mt-3 text-xs font-medium" style="color: var(--fr-muted)">
             {{ siteName }}
           </div>
-          <h1 class="mt-1 text-xl font-semibold tracking-tight" style="color: var(--fr-ink)">
+          <h1 class="mt-0.5 text-lg font-semibold tracking-tight" style="color: var(--fr-ink)">
             {{ adminEnabled ? t('loginTitle') : t('loginDisabledTitle') }}
           </h1>
           <p class="mt-1.5 text-xs leading-relaxed" style="color: var(--fr-muted)">
@@ -125,38 +120,37 @@ async function handleSubmit() {
           </p>
         </div>
 
-        <div v-if="loading" class="mt-6 space-y-3 py-4">
+        <div v-if="loading" class="mt-6 space-y-3">
+          <SkeletonBlock height="2.4rem" />
           <SkeletonBlock height="2.5rem" />
-          <SkeletonBlock height="2.75rem" />
         </div>
 
         <!-- Disabled State -->
-        <div v-else-if="!adminEnabled" class="mt-6 space-y-4">
+        <div v-else-if="!adminEnabled" class="mt-6 space-y-3.5">
           <div
-            class="flex items-start gap-2.5 rounded-xl p-3.5 text-xs"
+            class="flex items-start gap-2 rounded-lg p-3 text-xs"
             style="background: var(--fr-warning-soft); color: var(--fr-warning)"
           >
-            <ShieldOff class="mt-0.5 h-4 w-4 shrink-0" />
+            <FrIcon name="shield-off" :size="15" class="mt-0.5 shrink-0" />
             <span>{{ t('loginDisabledCmd') }}</span>
           </div>
           <div
-            class="flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 font-mono text-xs"
+            class="flex items-center justify-between gap-2 rounded-lg px-3 py-2 font-mono text-xs"
             style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line); color: var(--fr-ink)"
           >
             <span class="overflow-x-auto select-all">{{ setupCommand }}</span>
             <button
               type="button"
-              class="fr-btn-secondary inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-medium"
+              class="fr-btn-secondary inline-flex h-7 shrink-0 items-center gap-1 px-2 text-[11px] font-medium"
               @click="copySetupCmd"
             >
-              <Check v-if="copiedCmd" class="h-3 w-3" style="color: var(--fr-success)" />
-              <Copy v-else class="h-3 w-3" />
+              <FrIcon :name="copiedCmd ? 'check' : 'copy'" :size="12" />
               <span>{{ copiedCmd ? t('copied') : t('copy') }}</span>
             </button>
           </div>
           <router-link
             to="/"
-            class="fr-btn-secondary inline-flex h-10 w-full items-center justify-center rounded-xl text-sm font-medium no-underline"
+            class="fr-btn-secondary inline-flex h-9 w-full items-center justify-center text-xs font-medium no-underline"
           >
             {{ t('backToPortal') }}
           </router-link>
@@ -165,7 +159,7 @@ async function handleSubmit() {
         <!-- Login Form -->
         <form v-else class="mt-6 space-y-4" @submit.prevent="handleSubmit">
           <div>
-            <label for="admin-token-input" class="block text-xs font-medium" style="color: var(--fr-ink-secondary)">
+            <label for="admin-token-input" class="block text-xs font-medium" style="color: var(--fr-muted)">
               {{ t('tokenLabel') }}
             </label>
             <div class="relative mt-1.5">
@@ -176,48 +170,38 @@ async function handleSubmit() {
                 autocomplete="current-password"
                 autofocus
                 required
-                class="fr-input h-11 w-full pr-10 pl-3.5 font-mono text-sm"
+                class="fr-input h-10 w-full pr-9 pl-3 font-mono text-[13px]"
                 :placeholder="t('tokenPlaceholder')"
               />
               <button
                 type="button"
-                class="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-md p-1 transition-opacity hover:opacity-80"
-                style="color: var(--fr-muted)"
+                class="fr-btn-ghost absolute top-1/2 right-1.5 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center"
                 :aria-label="showToken ? t('tokenHide') : t('tokenShow')"
                 @click="showToken = !showToken"
               >
-                <EyeOff v-if="showToken" class="h-4 w-4" />
-                <Eye v-else class="h-4 w-4" />
+                <FrIcon :name="showToken ? 'eye-off' : 'eye'" :size="15" />
               </button>
             </div>
           </div>
 
           <div
             v-if="errorMsg"
-            class="flex items-center gap-2 rounded-xl px-3 py-2.5 text-xs"
+            class="flex items-center gap-2 rounded-lg px-3 py-2 text-xs"
             style="background: var(--fr-danger-soft); color: var(--fr-danger)"
             role="alert"
           >
-            <AlertCircle class="h-4 w-4 shrink-0" />
+            <FrIcon name="alert-circle" :size="14" class="shrink-0" />
             <span>{{ errorMsg }}</span>
           </div>
 
           <button
             type="submit"
             :disabled="submitting || !token.trim()"
-            class="fr-btn-primary inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl text-sm font-medium"
+            class="fr-btn-primary inline-flex h-10 w-full items-center justify-center gap-1.5 text-[13px] font-medium"
           >
-            <Lock class="h-4 w-4" />
+            <FrIcon name="lock" :size="14" />
             <span>{{ submitting ? t('loggingIn') : t('loginAction') }}</span>
           </button>
-
-          <div
-            class="flex items-start gap-2 rounded-xl px-3 py-2.5 text-[11px] leading-relaxed"
-            style="background: var(--fr-surface-soft); color: var(--fr-muted)"
-          >
-            <ShieldCheck class="mt-0.5 h-3.5 w-3.5 shrink-0" style="color: var(--fr-success)" />
-            <span>{{ t('loginZkFooter') }}</span>
-          </div>
         </form>
       </div>
     </main>

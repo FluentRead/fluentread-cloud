@@ -1,20 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import {
-  CheckCircle2,
-  Clock,
-  Database,
-  Download,
-  Eye,
-  HardDrive,
-  Info,
-  Layers,
-  RefreshCw,
-  Sparkles,
-  Table2,
-  Trash2,
-} from 'lucide-vue-next';
+import ConfirmModal from '@/components/ConfirmModal.vue';
 import ErrorBanner from '@/components/ErrorBanner.vue';
+import FrIcon from '@/components/FrIcon.vue';
 import SkeletonBlock from '@/components/SkeletonBlock.vue';
 import DonutChart, { type DonutSegment } from '@/components/charts/DonutChart.vue';
 import {
@@ -45,6 +33,8 @@ const runningGc = ref(false);
 const checkpointing = ref(false);
 const lastCheckpointDelta = ref<CheckpointResult | null>(null);
 const downloadingBackup = ref(false);
+const backupModalOpen = ref(false);
+const diagnosticsOpen = ref(false);
 
 let loadSeq = 0;
 let loadAbort: AbortController | null = null;
@@ -129,41 +119,13 @@ const gcBreakdownItems = computed(() => {
   const src = gcPreview.value?.reclaimed;
   const rec = stats.value?.reclaimable;
   return [
-    {
-      key: 'otp',
-      label: t('gcOtp'),
-      count: src ? src.otp_challenges_deleted : rec?.expired_otps ?? 0,
-    },
-    {
-      key: 'sessions',
-      label: t('gcSessions'),
-      count: src ? src.sessions_deleted : rec?.expired_sessions ?? 0,
-    },
-    {
-      key: 'refresh',
-      label: t('gcRefresh'),
-      count: src ? src.refresh_tokens_deleted : rec?.expired_refresh_tokens ?? 0,
-    },
-    {
-      key: 'idem',
-      label: t('gcIdem'),
-      count: src ? src.idempotency_keys_deleted : rec?.expired_idempotency_keys ?? 0,
-    },
-    {
-      key: 'grace',
-      label: t('gcGrace'),
-      count: src ? src.grace_tokens_scrubbed : rec?.expired_grace_tokens ?? 0,
-    },
-    {
-      key: 'admin_revoked',
-      label: t('gcAdminRevoked'),
-      count: src ? src.admin_revoked_deleted ?? 0 : rec?.expired_admin_revoked ?? 0,
-    },
-    {
-      key: 'audit',
-      label: t('gcAudit'),
-      count: src ? src.audit_logs_deleted : rec?.old_audit_logs ?? 0,
-    },
+    { key: 'otp', label: t('gcOtp'), count: src ? src.otp_challenges_deleted : rec?.expired_otps ?? 0 },
+    { key: 'sessions', label: t('gcSessions'), count: src ? src.sessions_deleted : rec?.expired_sessions ?? 0 },
+    { key: 'refresh', label: t('gcRefresh'), count: src ? src.refresh_tokens_deleted : rec?.expired_refresh_tokens ?? 0 },
+    { key: 'idem', label: t('gcIdem'), count: src ? src.idempotency_keys_deleted : rec?.expired_idempotency_keys ?? 0 },
+    { key: 'grace', label: t('gcGrace'), count: src ? src.grace_tokens_scrubbed : rec?.expired_grace_tokens ?? 0 },
+    { key: 'admin_revoked', label: t('gcAdminRevoked'), count: src ? src.admin_revoked_deleted ?? 0 : rec?.expired_admin_revoked ?? 0 },
+    { key: 'audit', label: t('gcAudit'), count: src ? src.audit_logs_deleted : rec?.old_audit_logs ?? 0 },
   ];
 });
 
@@ -218,12 +180,7 @@ async function triggerPreviewGC() {
     const res = await api.previewGC();
     gcPreview.value = res;
     if (res.total_rows > 0) {
-      toast.info(
-        t('gcPreviewBanner', {
-          rows: res.total_rows,
-          bytes: formatBytes(res.estimated_reclaim_bytes),
-        }),
-      );
+      toast.info(t('gcPreviewBanner', { rows: res.total_rows, bytes: formatBytes(res.estimated_reclaim_bytes) }));
     } else {
       toast.info(t('gcPreviewClean'));
     }
@@ -284,7 +241,7 @@ async function triggerCheckpoint() {
   }
 }
 
-async function triggerBackupDownload() {
+async function confirmAndDownloadBackup() {
   if (downloadingBackup.value) return;
   downloadingBackup.value = true;
   actionError.value = '';
@@ -301,6 +258,7 @@ async function triggerBackupDownload() {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    backupModalOpen.value = false;
     toast.success(t('backupDone'));
     await load();
   } catch (err) {
@@ -313,6 +271,9 @@ async function triggerBackupDownload() {
 
 useKeyboardShortcuts({
   onRefresh: () => void load(),
+  onEscape: () => {
+    if (backupModalOpen.value) backupModalOpen.value = false;
+  },
 });
 
 onMounted(() => {
@@ -326,8 +287,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="space-y-6">
-    <!-- Error Banner -->
+  <div class="space-y-5">
     <ErrorBanner
       v-if="loadError || actionError"
       :message="loadError ? t('errLoadFailed', { msg: loadError }) : t('errActionFailed', { msg: actionError })"
@@ -335,23 +295,20 @@ onUnmounted(() => {
       @retry="actionError = ''; load()"
     />
 
-    <!-- Top 3 Summary Cards -->
+    <!-- Top 3 Summary Cards (Neutral, Monochrome FrIcon) -->
     <div v-if="loading && !stats" class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-      <div v-for="i in 3" :key="i" class="fr-card space-y-3 p-5">
-        <SkeletonBlock height="0.85rem" />
-        <SkeletonBlock height="1.75rem" />
-        <SkeletonBlock height="0.75rem" />
+      <div v-for="i in 3" :key="i" class="fr-card space-y-2.5 p-5">
+        <SkeletonBlock height="0.8rem" />
+        <SkeletonBlock height="1.6rem" />
+        <SkeletonBlock height="0.7rem" />
       </div>
     </div>
 
     <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-      <!-- Total Ciphertext -->
-      <div class="fr-card fr-card-hover p-5">
+      <div class="fr-card p-5">
         <div class="flex items-center justify-between">
           <span class="text-xs font-medium" style="color: var(--fr-muted)">{{ t('storageTotalEncrypted') }}</span>
-          <span class="flex h-9 w-9 items-center justify-center rounded-xl" style="background: var(--fr-brand-soft); color: var(--fr-brand)">
-            <HardDrive class="h-4 w-4" />
-          </span>
+          <FrIcon name="hard-drive" :size="16" style="color: var(--fr-muted)" />
         </div>
         <div class="tabular-nums mt-2.5 text-2xl font-semibold">
           {{ stats ? formatBytes(stats.total_storage_bytes) : '—' }}
@@ -368,19 +325,12 @@ onUnmounted(() => {
         </div>
         <div v-if="stats && maxTotalStorage > 0" class="mt-2.5">
           <div class="tabular-nums flex items-center justify-between text-[11px]" style="color: var(--fr-muted)">
-            <span>
-              {{
-                t('capacityStorage', {
-                  used: formatBytes(stats.total_storage_bytes),
-                  max: formatBytes(maxTotalStorage),
-                })
-              }}
-            </span>
+            <span>{{ formatBytes(maxTotalStorage) }}</span>
             <span>{{ usagePercent(stats.total_storage_bytes, maxTotalStorage) }}%</span>
           </div>
           <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full" style="background: var(--fr-line)">
             <div
-              class="h-full rounded-full transition-all duration-300"
+              class="h-full rounded-full"
               :style="{
                 width: `${Math.max(
                   stats.total_storage_bytes > 0 ? 3 : 0,
@@ -393,13 +343,10 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- SQLite Disk Footprint -->
-      <div class="fr-card fr-card-hover p-5">
+      <div class="fr-card p-5">
         <div class="flex items-center justify-between">
           <span class="text-xs font-medium" style="color: var(--fr-muted)">{{ t('storageDbDisk') }}</span>
-          <span class="flex h-9 w-9 items-center justify-center rounded-xl" style="background: var(--fr-info-soft); color: var(--fr-info)">
-            <Database class="h-4 w-4" />
-          </span>
+          <FrIcon name="database" :size="16" style="color: var(--fr-muted)" />
         </div>
         <div class="tabular-nums mt-2.5 text-2xl font-semibold">
           {{ stats ? formatBytes(stats.db_file_bytes) : '—' }}
@@ -415,18 +362,12 @@ onUnmounted(() => {
               : '—'
           }}
         </div>
-        <div class="mt-1 text-[11px]" style="color: var(--fr-muted)">
-          {{ t('storageDbMeta') }}
-        </div>
       </div>
 
-      <!-- Pending GC -->
-      <div class="fr-card fr-card-hover p-5">
+      <div class="fr-card p-5">
         <div class="flex items-center justify-between">
           <span class="text-xs font-medium" style="color: var(--fr-muted)">{{ t('storagePendingGc') }}</span>
-          <span class="flex h-9 w-9 items-center justify-center rounded-xl" style="background: var(--fr-success-soft); color: var(--fr-success)">
-            <Sparkles class="h-4 w-4" />
-          </span>
+          <FrIcon name="sparkles" :size="16" style="color: var(--fr-muted)" />
         </div>
         <div class="tabular-nums mt-2.5 text-2xl font-semibold">
           {{ stats ? formatNumber(pendingRows) : '—' }}
@@ -437,168 +378,106 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- SQLite Breakdown & Table Row Counts + Slot Breakdown -->
-    <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      <!-- SQLite Storage Breakdown + Table Counts -->
-      <section class="fr-card p-5 lg:col-span-6">
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <Database class="h-4 w-4" style="color: var(--fr-info)" />
-            <h2 class="text-sm font-semibold">{{ t('storageSqliteBreakdownTitle') }}</h2>
-          </div>
+    <!-- Primary Decision 1: Encrypted Storage by Slot Category -->
+    <section class="fr-card p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-sm font-semibold">{{ t('storageBySlot') }}</h2>
+        <div class="flex items-center gap-4 text-xs" style="color: var(--fr-muted)">
+          <span class="inline-flex items-center gap-1.5">
+            <span class="h-2 w-2 rounded-full" style="background: var(--fr-brand)" />
+            {{ t('storageLegendActive') }}
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <span class="h-2 w-2 rounded-full" style="background: var(--fr-muted); opacity: 0.65" />
+            {{ t('storageLegendSnapshots') }}
+          </span>
           <button
             type="button"
-            class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium"
+            class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
             :disabled="loading"
             @click="load"
           >
-            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
+            <FrIcon name="refresh" :size="13" :class="{ 'fr-spin': loading }" />
             <span>{{ t('refresh') }}</span>
           </button>
         </div>
+      </div>
 
-        <div v-if="stats" class="mt-5 space-y-5">
-          <DonutChart
-            :segments="sqliteDonutSegments"
-            :center-label="t('storageDbDisk')"
-            :center-value="formatBytes(stats.db_file_bytes)"
-            :size="144"
-          />
-
-          <div
-            v-if="stats.sqlite"
-            class="tabular-nums rounded-xl px-3.5 py-2.5 font-mono text-[11px]"
-            style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line); color: var(--fr-muted)"
-          >
-            {{
-              t('storageSqlitePages', {
-                pageSize: formatBytes(stats.sqlite.page_size),
-                pages: formatNumber(stats.sqlite.page_count),
-                freePages: formatNumber(stats.sqlite.freelist_count),
-              })
-            }}
-          </div>
-
-          <!-- Table Row Counts -->
-          <div v-if="tableRowEntries.length > 0">
-            <div class="mb-2.5 flex items-center gap-1.5 text-xs font-semibold" style="color: var(--fr-ink)">
-              <Table2 class="h-3.5 w-3.5" style="color: var(--fr-muted)" />
-              <span>{{ t('storageTableCountsTitle') }}</span>
-            </div>
-            <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
-              <div
-                v-for="entry in tableRowEntries"
-                :key="entry.name"
-                class="flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
-                style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line)"
-              >
-                <span class="truncate font-mono text-[11px]" style="color: var(--fr-muted)">{{ entry.name }}</span>
-                <span class="tabular-nums shrink-0 font-mono font-semibold" style="color: var(--fr-ink)">
-                  {{ formatNumber(entry.count) }}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Slot Ciphertext Distribution -->
-      <section class="fr-card p-5 lg:col-span-6">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="text-sm font-semibold">{{ t('storageBySlot') }}</h2>
-          <div class="flex items-center gap-3 text-[11px]" style="color: var(--fr-muted)">
-            <span class="inline-flex items-center gap-1.5">
-              <span class="h-2.5 w-2.5 rounded-full" style="background: var(--fr-brand)" />
-              {{ t('storageLegendActive') }}
-            </span>
-            <span class="inline-flex items-center gap-1.5">
-              <span class="h-2.5 w-2.5 rounded-full" style="background: var(--fr-info); opacity: 0.7" />
-              {{ t('storageLegendSnapshots') }}
+      <div v-if="loading && !stats" class="mt-4 space-y-3">
+        <SkeletonBlock :lines="4" height="1.75rem" />
+      </div>
+      <div v-else-if="stats" class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div v-for="row in stats.by_slot" :key="row.slot" class="fr-card-soft p-3.5">
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-medium" style="color: var(--fr-ink)">{{ slotLabel(row.slot) }}</span>
+            <span class="tabular-nums font-mono text-[11px]" style="color: var(--fr-muted)">
+              {{ formatBytes(row.active_bytes + row.snapshot_bytes) }}
+              · {{ row.active_count }}/{{ row.snapshot_count }}
             </span>
           </div>
-        </div>
-
-        <div v-if="loading && !stats" class="mt-4 space-y-3">
-          <SkeletonBlock :lines="4" height="2rem" />
-        </div>
-
-        <div v-else-if="stats" class="mt-5 space-y-4">
-          <div v-for="row in stats.by_slot" :key="row.slot">
-            <div class="flex items-center justify-between gap-2 text-xs">
-              <span class="font-medium" style="color: var(--fr-ink)">{{ slotLabel(row.slot) }}</span>
-              <span class="tabular-nums font-mono text-[11px]" style="color: var(--fr-muted)">
-                {{ formatBytes(row.active_bytes + row.snapshot_bytes) }}
-                · {{ row.active_count }} {{ t('storageLegendActive') }} / {{ row.snapshot_count }} {{ t('storageLegendSnapshots') }}
-              </span>
-            </div>
-            <div class="mt-1.5 flex h-2.5 w-full overflow-hidden rounded-full" style="background: var(--fr-line)">
-              <div
-                class="h-full transition-all duration-300"
-                :style="{
-                  width: `${Math.round((row.active_bytes / maxSlotBytes) * 100)}%`,
-                  background: 'var(--fr-brand)',
-                }"
-              />
-              <div
-                class="h-full transition-all duration-300"
-                :style="{
-                  width: `${Math.round((row.snapshot_bytes / maxSlotBytes) * 100)}%`,
-                  background: 'var(--fr-info)',
-                  opacity: 0.65,
-                }"
-              />
-            </div>
+          <div class="mt-2 flex h-2 w-full overflow-hidden rounded-full" style="background: var(--fr-line)">
+            <div
+              class="h-full"
+              :style="{
+                width: `${Math.round((row.active_bytes / maxSlotBytes) * 100)}%`,
+                background: 'var(--fr-brand)',
+              }"
+            />
+            <div
+              class="h-full"
+              :style="{
+                width: `${Math.round((row.snapshot_bytes / maxSlotBytes) * 100)}%`,
+                background: 'var(--fr-muted)',
+                opacity: 0.55,
+              }"
+            />
           </div>
         </div>
-      </section>
-    </div>
+      </div>
+    </section>
 
-    <!-- Interactive Garbage Collection & SQLite Maintenance Row -->
+    <!-- Primary Decisions 2 & 3: Data Minimization GC + WAL Checkpoint & Hot Backup -->
     <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      <!-- Garbage Collection Card with Dry-Run Preview -->
+      <!-- GC Card -->
       <section class="fr-card p-5 lg:col-span-7">
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 class="text-sm font-semibold" style="color: var(--fr-ink)">{{ t('gcTitle') }}</h2>
-            <p class="mt-1 text-xs leading-relaxed" style="color: var(--fr-muted)">
-              {{ t('gcDesc') }}
-            </p>
+            <p class="mt-0.5 text-xs" style="color: var(--fr-muted)">{{ t('gcDesc') }}</p>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-2">
             <button
               type="button"
               :disabled="previewingGc || runningGc"
-              class="fr-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+              class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
               @click="triggerPreviewGC"
             >
-              <Eye class="h-3.5 w-3.5" style="color: var(--fr-info)" />
+              <FrIcon name="eye" :size="13" />
               <span>{{ previewingGc ? t('gcPreviewing') : t('gcPreviewBtn') }}</span>
             </button>
             <button
               type="button"
               :disabled="runningGc"
-              class="fr-btn-primary inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium"
+              class="fr-btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
               @click="triggerGC"
             >
-              <Trash2 class="h-3.5 w-3.5" />
+              <FrIcon name="trash" :size="13" />
               <span>{{ runningGc ? t('gcRunning') : t('gcRunBtn') }}</span>
             </button>
           </div>
         </div>
 
-        <!-- Dry-Run Preview Callout -->
         <div
           v-if="gcPreview"
-          class="mt-4 flex items-start gap-2.5 rounded-xl px-3.5 py-2.5 text-xs"
+          class="mt-4 flex items-center gap-2 rounded-lg px-3 py-2 text-xs"
           :style="
             gcPreview.total_rows > 0
-              ? 'background: var(--fr-info-soft); color: var(--fr-info); border: 1px solid color-mix(in srgb, var(--fr-info) 24%, transparent)'
-              : 'background: var(--fr-success-soft); color: var(--fr-success); border: 1px solid color-mix(in srgb, var(--fr-success) 24%, transparent)'
+              ? 'background: var(--fr-info-soft); color: var(--fr-info)'
+              : 'background: var(--fr-success-soft); color: var(--fr-success)'
           "
           role="status"
         >
-          <Info v-if="gcPreview.total_rows > 0" class="mt-0.5 h-4 w-4 shrink-0" />
-          <CheckCircle2 v-else class="mt-0.5 h-4 w-4 shrink-0" />
+          <FrIcon :name="gcPreview.total_rows > 0 ? 'info' : 'check-circle'" :size="14" class="shrink-0" />
           <span>
             {{
               gcPreview.total_rows > 0
@@ -615,16 +494,12 @@ onUnmounted(() => {
           <li
             v-for="item in gcBreakdownItems"
             :key="item.key"
-            class="flex items-center justify-between py-2.5"
+            class="flex items-center justify-between py-2"
           >
             <span style="color: var(--fr-muted)">{{ item.label }}</span>
             <span
-              class="tabular-nums rounded-md px-2 py-0.5 font-mono text-xs font-semibold"
-              :style="
-                item.count > 0
-                  ? 'background: var(--fr-warning-soft); color: var(--fr-warning)'
-                  : 'background: var(--fr-surface-soft); color: var(--fr-muted)'
-              "
+              class="tabular-nums font-mono text-xs font-medium"
+              :style="{ color: item.count > 0 ? 'var(--fr-warning)' : 'var(--fr-muted)' }"
             >
               {{ formatNumber(item.count) }}
             </span>
@@ -632,74 +507,55 @@ onUnmounted(() => {
         </ul>
       </section>
 
-      <!-- SQLite Maintenance & Snapshot Backup -->
+      <!-- WAL Checkpoint & Hot Backup Card -->
       <section class="fr-card flex flex-col justify-between p-5 lg:col-span-5">
         <div>
-          <h2 class="text-sm font-semibold" style="color: var(--fr-ink)">
-            {{ t('storageMaintTitle') }}
-          </h2>
-          <p class="mt-1 text-xs leading-relaxed" style="color: var(--fr-muted)">
-            {{ t('storageMaintDesc') }}
-          </p>
+          <h2 class="text-sm font-semibold" style="color: var(--fr-ink)">{{ t('storageMaintTitle') }}</h2>
+          <p class="mt-0.5 text-xs" style="color: var(--fr-muted)">{{ t('storageMaintDesc') }}</p>
 
-          <!-- Maintenance Timestamps -->
           <div v-if="stats?.maintenance" class="mt-4 grid grid-cols-2 gap-2.5 text-xs">
             <div class="fr-card-soft px-3 py-2.5">
-              <div class="flex items-center gap-1 text-[11px]" style="color: var(--fr-muted)">
-                <Clock class="h-3 w-3" /> {{ t('storageLastGc') }}
-              </div>
-              <div class="tabular-nums mt-1 font-medium" style="color: var(--fr-ink)">
+              <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('storageLastGc') }}</div>
+              <div class="tabular-nums mt-0.5 font-medium" style="color: var(--fr-ink)">
                 {{ formatRelativeTime(stats.maintenance.last_gc_at, locale, t('never')) }}
               </div>
             </div>
             <div class="fr-card-soft px-3 py-2.5">
-              <div class="flex items-center gap-1 text-[11px]" style="color: var(--fr-muted)">
-                <Clock class="h-3 w-3" /> {{ t('storageLastCheckpoint') }}
-              </div>
-              <div class="tabular-nums mt-1 font-medium" style="color: var(--fr-ink)">
+              <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('storageLastCheckpoint') }}</div>
+              <div class="tabular-nums mt-0.5 font-medium" style="color: var(--fr-ink)">
                 {{ formatRelativeTime(stats.maintenance.last_checkpoint_at, locale, t('never')) }}
               </div>
             </div>
             <div class="fr-card-soft px-3 py-2.5">
-              <div class="flex items-center gap-1 text-[11px]" style="color: var(--fr-muted)">
-                <Clock class="h-3 w-3" /> {{ t('storageLastBackup') }}
-              </div>
-              <div class="tabular-nums mt-1 font-medium" style="color: var(--fr-ink)">
+              <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('storageLastBackup') }}</div>
+              <div class="tabular-nums mt-0.5 font-medium" style="color: var(--fr-ink)">
                 {{ formatRelativeTime(stats.maintenance.last_backup_at, locale, t('never')) }}
               </div>
             </div>
             <div class="fr-card-soft px-3 py-2.5">
               <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('storageEstBackup') }}</div>
-              <div class="tabular-nums mt-1 font-mono font-medium" style="color: var(--fr-ink)">
+              <div class="tabular-nums mt-0.5 font-mono font-medium" style="color: var(--fr-ink)">
                 {{ formatBytes(stats.maintenance.estimated_backup_bytes || stats.db_file_bytes) }}
               </div>
             </div>
           </div>
 
-          <!-- WAL Checkpoint Before/After Delta Feedback -->
           <div
-            v-if="lastCheckpointDelta"
-            class="mt-4 rounded-xl p-3.5 text-xs"
-            style="background: var(--fr-success-soft); color: var(--fr-success); border: 1px solid color-mix(in srgb, var(--fr-success) 24%, transparent)"
+            v-if="lastCheckpointDelta && lastCheckpointDelta.before && lastCheckpointDelta.after"
+            class="mt-3.5 flex items-center gap-2 rounded-lg px-3 py-2 text-xs"
+            style="background: var(--fr-success-soft); color: var(--fr-success)"
             role="status"
           >
-            <div class="flex items-center gap-1.5 font-semibold">
-              <CheckCircle2 class="h-4 w-4 shrink-0" />
-              <span>{{ t('checkpointDeltaTitle') }}</span>
-            </div>
-            <div class="tabular-nums mt-1.5 space-y-0.5 text-[11px]">
-              <div v-if="lastCheckpointDelta.before && lastCheckpointDelta.after">
-                {{
-                  t('checkpointDeltaWal', {
-                    before: formatBytes(lastCheckpointDelta.before.db_wal_bytes),
-                    after: formatBytes(lastCheckpointDelta.after.db_wal_bytes),
-                  })
-                }}
-              </div>
-              <div v-if="typeof lastCheckpointDelta.reclaimed_wal_bytes === 'number'">
-                {{ t('checkpointDeltaReclaimed', { bytes: formatBytes(Math.max(0, lastCheckpointDelta.reclaimed_wal_bytes)) }) }}
-              </div>
-            </div>
+            <FrIcon name="check-circle" :size="14" class="shrink-0" />
+            <span class="tabular-nums">
+              {{
+                t('checkpointDeltaWal', {
+                  before: formatBytes(lastCheckpointDelta.before.db_wal_bytes),
+                  after: formatBytes(lastCheckpointDelta.after.db_wal_bytes),
+                  reclaimed: formatBytes(Math.max(0, lastCheckpointDelta.reclaimed_wal_bytes ?? 0)),
+                })
+              }}
+            </span>
           </div>
         </div>
 
@@ -707,24 +563,105 @@ onUnmounted(() => {
           <button
             type="button"
             :disabled="checkpointing"
-            class="fr-btn-secondary inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl text-xs font-medium"
+            class="fr-btn-secondary inline-flex h-9 w-full items-center justify-center gap-1.5 text-xs font-medium"
             @click="triggerCheckpoint"
           >
-            <Layers class="h-4 w-4" style="color: var(--fr-info)" />
+            <FrIcon name="layers" :size="14" />
             <span>{{ checkpointing ? t('checkpointing') : t('checkpointBtn') }}</span>
           </button>
 
           <button
             type="button"
+            data-testid="backup-download-trigger"
             :disabled="downloadingBackup"
-            class="fr-btn-primary inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl text-xs font-medium"
-            @click="triggerBackupDownload"
+            class="fr-btn-primary inline-flex h-9 w-full items-center justify-center gap-1.5 text-xs font-medium"
+            @click="backupModalOpen = true"
           >
-            <Download class="h-4 w-4" />
+            <FrIcon name="download" :size="14" />
             <span>{{ downloadingBackup ? t('backingUp') : t('backupBtn') }}</span>
           </button>
         </div>
       </section>
     </div>
+
+    <!-- Single-Line Collapsible Disclosure: Low-Level Database Diagnostics (Collapsed by Default) -->
+    <section class="fr-card overflow-hidden">
+      <button
+        type="button"
+        data-testid="storage-diagnostics-toggle"
+        class="flex w-full items-center justify-between px-5 py-3.5 text-left text-xs font-medium"
+        style="color: var(--fr-muted)"
+        :aria-expanded="diagnosticsOpen"
+        @click="diagnosticsOpen = !diagnosticsOpen"
+      >
+        <span class="flex items-center gap-2">
+          <FrIcon name="database" :size="14" />
+          <span style="color: var(--fr-ink)">{{ t('storageDiagnosticsToggle') }}</span>
+          <span v-if="stats?.sqlite && !diagnosticsOpen" class="tabular-nums hidden text-[11px] sm:inline">
+            {{ stats.sqlite.journal_mode.toUpperCase() }} · {{ formatNumber(stats.sqlite.page_count) }} pages
+          </span>
+        </span>
+        <FrIcon :name="diagnosticsOpen ? 'chevron-down' : 'chevron-right'" :size="14" />
+      </button>
+
+      <div
+        v-if="diagnosticsOpen && stats"
+        class="grid grid-cols-1 gap-5 border-t p-5 lg:grid-cols-12"
+        style="border-color: var(--fr-line)"
+      >
+        <div class="space-y-4 lg:col-span-6">
+          <DonutChart
+            :segments="sqliteDonutSegments"
+            :center-label="t('storageDbDisk')"
+            :center-value="formatBytes(stats.db_file_bytes)"
+            :size="136"
+          />
+          <div
+            v-if="stats.sqlite"
+            class="tabular-nums rounded-lg px-3 py-2 font-mono text-[11px]"
+            style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line); color: var(--fr-muted)"
+          >
+            {{
+              t('storageSqlitePages', {
+                pageSize: formatBytes(stats.sqlite.page_size),
+                pages: formatNumber(stats.sqlite.page_count),
+                freePages: formatNumber(stats.sqlite.freelist_count),
+              })
+            }}
+          </div>
+        </div>
+
+        <div v-if="tableRowEntries.length > 0" class="lg:col-span-6">
+          <div class="mb-2.5 text-xs font-semibold" style="color: var(--fr-ink)">
+            {{ t('storageTableCountsTitle') }}
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <div
+              v-for="entry in tableRowEntries"
+              :key="entry.name"
+              class="flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs"
+              style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line)"
+            >
+              <span class="truncate font-mono text-[11px]" style="color: var(--fr-muted)">{{ entry.name }}</span>
+              <span class="tabular-nums shrink-0 font-mono font-medium" style="color: var(--fr-ink)">
+                {{ formatNumber(entry.count) }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Backup Security Warning Confirmation Modal -->
+    <ConfirmModal
+      :open="backupModalOpen"
+      tone="warning"
+      :title="t('backupModalTitle')"
+      :description="t('backupModalDesc')"
+      :confirm-label="t('backupModalConfirm')"
+      :busy="downloadingBackup"
+      @close="backupModalOpen = false"
+      @confirm="confirmAndDownloadBackup"
+    />
   </div>
 </template>

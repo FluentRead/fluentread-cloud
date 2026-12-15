@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { ChevronLeft, ChevronRight } from 'lucide-vue-next';
+import FrIcon from '@/components/FrIcon.vue';
 import { useI18n } from '@/lib/i18n';
 
 const props = withDefaults(
@@ -24,16 +24,13 @@ const emit = defineEmits<{
 const { t } = useI18n();
 
 const totalPages = computed(() => Math.max(1, Math.ceil(props.total / Math.max(1, props.limit))));
-
 const rangeStart = computed(() => (props.total === 0 ? 0 : (props.page - 1) * props.limit + 1));
 const rangeEnd = computed(() => Math.min(props.total, props.page * props.limit));
 
 const visiblePages = computed<Array<number | 'ellipsis-left' | 'ellipsis-right'>>(() => {
   const tp = totalPages.value;
   const cur = props.page;
-  if (tp <= 7) {
-    return Array.from({ length: tp }, (_, i) => i + 1);
-  }
+  if (tp <= 7) return Array.from({ length: tp }, (_, i) => i + 1);
   const items: Array<number | 'ellipsis-left' | 'ellipsis-right'> = [1];
   if (cur > 3) items.push('ellipsis-left');
   const start = Math.max(2, cur - 1);
@@ -51,9 +48,7 @@ function go(next: number) {
 
 function onLimitChange(event: Event) {
   const val = Number((event.target as HTMLSelectElement).value);
-  if (Number.isFinite(val) && val > 0) {
-    emit('update:limit', val);
-  }
+  if (Number.isFinite(val) && val > 0) emit('update:limit', val);
 }
 </script>
 
@@ -83,12 +78,12 @@ function onLimitChange(event: Event) {
     <div v-if="totalPages > 1" class="flex items-center gap-1">
       <button
         type="button"
-        class="fr-btn-secondary inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium"
+        class="fr-btn-secondary inline-flex h-8 items-center gap-1 px-2.5 text-xs font-medium"
         :disabled="loading || page <= 1"
         :aria-label="t('prevPage')"
         @click="go(page - 1)"
       >
-        <ChevronLeft class="h-3.5 w-3.5" />
+        <FrIcon name="chevron-left" :size="13" />
         <span class="hidden sm:inline">{{ t('prevPage') }}</span>
       </button>
 
@@ -97,7 +92,7 @@ function onLimitChange(event: Event) {
         <button
           v-else
           type="button"
-          class="tabular-nums inline-flex h-8 min-w-8 items-center justify-center rounded-lg px-2 text-xs font-medium transition-colors"
+          class="tabular-nums inline-flex h-8 min-w-8 items-center justify-center rounded-lg px-2 text-xs font-medium"
           :disabled="loading"
           :style="
             item === page
@@ -113,13 +108,13 @@ function onLimitChange(event: Event) {
 
       <button
         type="button"
-        class="fr-btn-secondary inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium"
+        class="fr-btn-secondary inline-flex h-8 items-center gap-1 px-2.5 text-xs font-medium"
         :disabled="loading || page >= totalPages"
         :aria-label="t('nextPage')"
         @click="go(page + 1)"
       >
         <span class="hidden sm:inline">{{ t('nextPage') }}</span>
-        <ChevronRight class="h-3.5 w-3.5" />
+        <FrIcon name="chevron-right" :size="13" />
       </button>
     </div>
   </div>

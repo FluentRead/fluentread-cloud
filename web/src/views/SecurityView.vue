@@ -1,29 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import {
-  AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  Copy,
-  Download,
-  Info,
-  Mail,
-  Radio,
-  RefreshCw,
-  Search,
-  Send,
-  Settings,
-  Shield,
-  ShieldCheck,
-  X,
-  XCircle,
-} from 'lucide-vue-next';
 import EmptyState from '@/components/EmptyState.vue';
 import ErrorBanner from '@/components/ErrorBanner.vue';
+import FrIcon from '@/components/FrIcon.vue';
 import PaginationBar from '@/components/PaginationBar.vue';
 import SkeletonBlock from '@/components/SkeletonBlock.vue';
 import {
@@ -31,7 +11,9 @@ import {
   api,
   isAbortError,
   isUnauthorizedError,
+  type AdminActiveSession,
   type AdminConfigSnapshot,
+  type AdminOverview,
   type AuditActorType,
   type AuditListSummary,
   type AuditLogEntry,
@@ -44,12 +26,15 @@ import {
   formatNumber,
   formatRelativeTime,
   formatTime,
+  formatUptime,
 } from '@/lib/format';
 import { useI18n } from '@/lib/i18n';
+import { usePrivacyMask } from '@/lib/privacy';
 import { useKeyboardShortcuts } from '@/lib/shortcuts';
 import { useToast } from '@/lib/toast';
 
 const { t, locale, formatAuditAction, formatChecklistTitle } = useI18n();
+const { maskText } = usePrivacyMask();
 const toast = useToast();
 const route = useRoute();
 const router = useRouter();
@@ -77,10 +62,15 @@ const exporting = ref<'csv' | 'json' | null>(null);
 const expandedId = ref<number | null>(null);
 const auditSearchInputRef = ref<HTMLInputElement | null>(null);
 
-// Config state
+// Config & Active Admin Sessions state
 const configSnap = ref<AdminConfigSnapshot | null>(null);
+const runtimeMeta = ref<AdminOverview['runtime'] | null>(null);
 const configLoading = ref(false);
 const configError = ref('');
+const adminSessions = ref<AdminActiveSession[]>([]);
+const sessionsLoading = ref(false);
+const revokingSessionId = ref<string | null>(null);
+const revokingOthers = ref(false);
 
 // Mailer test state
 const testEmail = ref('');
@@ -94,18 +84,22 @@ const mailResult = ref<{
   diagnostics?: MailerDiagnostics;
 } | null>(null);
 
-// Request guards, abort controllers & timers
 let auditSeq = 0;
 let auditAbort: AbortController | null = null;
 let configSeq = 0;
 let configAbort: AbortController | null = null;
+let sessionsAbort: AbortController | null = null;
 let searchTimer: number | undefined;
 let autoRefreshTimer: number | undefined;
 
 const defaultActionOptions = [
   'admin_login',
   'admin_login_rate_limited',
+  'admin_login_locked',
   'admin_logout',
+  'admin_session_revoke',
+  'admin_sessions_revoke_others',
+  'admin_sessions_revoke_all',
   'admin_quota_update',
   'admin_suspend_user',
   'admin_unsuspend_user',
@@ -116,7 +110,7 @@ const defaultActionOptions = [
   'admin_gc_run',
   'system_gc_run',
   'admin_wal_checkpoint',
-  'admin_db_backup',
+  'admin_backup_download',
   'admin_audit_export',
   'mailer_test',
   'auth_login',
@@ -158,15 +152,18 @@ const checklistPassCount = computed(
   () => (configSnap.value?.checklist ?? []).filter((c) => c.status === 'pass').length,
 );
 
+const otherAdminSessionCount = computed(
+  () => adminSessions.value.filter((s) => !s.is_current).length,
+);
+
 function computeFromIso(range: TimeRange): string | undefined {
   if (!range) return undefined;
-  const now = Date.now();
   const msMap: Record<Exclude<TimeRange, ''>, number> = {
     '24h': 24 * 3600 * 1000,
     '7d': 7 * 24 * 3600 * 1000,
     '30d': 30 * 24 * 3600 * 1000,
   };
-  return new Date(now - msMap[range]).toISOString();
+  return new Date(Date.now() - msMap[range]).toISOString();
 }
 
 function inferActorType(entry: AuditLogEntry): string {
@@ -176,46 +173,16 @@ function inferActorType(entry: AuditLogEntry): string {
   return 'user';
 }
 
-function actorBadgeStyle(actorType: string): string {
-  if (actorType === 'admin') {
-    return 'background: var(--fr-brand-soft); color: var(--fr-brand-on-soft)';
-  }
-  if (actorType === 'system') {
-    return 'background: var(--fr-purple-soft); color: var(--fr-purple)';
-  }
-  return 'background: var(--fr-info-soft); color: var(--fr-info)';
-}
-
 function auditStatusStyle(status: string): string {
-  if (status === 'ok') {
-    return 'background: var(--fr-success-soft); color: var(--fr-success)';
-  }
-  if (status === 'warn' || status === 'rate_limited') {
-    return 'background: var(--fr-warning-soft); color: var(--fr-warning)';
-  }
+  if (status === 'ok') return 'background: var(--fr-success-soft); color: var(--fr-success)';
+  if (status === 'warn' || status === 'rate_limited') return 'background: var(--fr-warning-soft); color: var(--fr-warning)';
   return 'background: var(--fr-danger-soft); color: var(--fr-danger)';
 }
 
 function checklistTone(status: 'pass' | 'warn' | 'fail') {
-  if (status === 'pass') {
-    return {
-      bg: 'var(--fr-success-soft)',
-      fg: 'var(--fr-success)',
-      label: t('checklistStatusPass'),
-    };
-  }
-  if (status === 'warn') {
-    return {
-      bg: 'var(--fr-warning-soft)',
-      fg: 'var(--fr-warning)',
-      label: t('checklistStatusWarn'),
-    };
-  }
-  return {
-    bg: 'var(--fr-danger-soft)',
-    fg: 'var(--fr-danger)',
-    label: t('checklistStatusFail'),
-  };
+  if (status === 'pass') return { bg: 'var(--fr-success-soft)', fg: 'var(--fr-success)', label: t('checklistStatusPass') };
+  if (status === 'warn') return { bg: 'var(--fr-warning-soft)', fg: 'var(--fr-warning)', label: t('checklistStatusWarn') };
+  return { bg: 'var(--fr-danger-soft)', fg: 'var(--fr-danger)', label: t('checklistStatusFail') };
 }
 
 function registrationModeLabel(mode?: string): string {
@@ -253,7 +220,13 @@ async function copyValue(val: string) {
 }
 
 async function copyEntryJson(entry: AuditLogEntry) {
-  await copyValue(JSON.stringify(entry, null, 2));
+  const sanitized = {
+    ...entry,
+    actor: maskText(entry.actor),
+    target: maskText(entry.target),
+    detail: maskText(entry.detail),
+  };
+  await copyValue(JSON.stringify(sanitized, null, 2));
 }
 
 async function loadAudit(silent = false) {
@@ -262,9 +235,7 @@ async function loadAudit(silent = false) {
   const ctrl = new AbortController();
   auditAbort = ctrl;
 
-  if (!silent) {
-    auditLoading.value = true;
-  }
+  if (!silent) auditLoading.value = true;
   auditError.value = '';
   try {
     const res = await api.listAudit(
@@ -287,9 +258,7 @@ async function loadAudit(silent = false) {
     if (seq !== auditSeq || isAbortError(err) || isUnauthorizedError(err)) return;
     auditError.value = err instanceof Error && err.message ? err.message : t('errNetwork');
   } finally {
-    if (seq === auditSeq) {
-      auditLoading.value = false;
-    }
+    if (seq === auditSeq) auditLoading.value = false;
   }
 }
 
@@ -315,11 +284,57 @@ async function handleExport(format: 'csv' | 'json') {
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
     toast.success(t('auditExportSuccess'));
+    void loadAudit(true);
   } catch (err) {
     if (isUnauthorizedError(err)) return;
     toast.error(t('errActionFailed', { msg: err instanceof Error ? err.message : t('errNetwork') }));
   } finally {
     exporting.value = null;
+  }
+}
+
+async function loadAdminSessions() {
+  sessionsAbort?.abort();
+  const ctrl = new AbortController();
+  sessionsAbort = ctrl;
+  sessionsLoading.value = true;
+  try {
+    const res = await api.listAdminSessions(ctrl.signal);
+    adminSessions.value = res.sessions ?? [];
+  } catch (err) {
+    if (isAbortError(err) || isUnauthorizedError(err)) return;
+  } finally {
+    sessionsLoading.value = false;
+  }
+}
+
+async function handleRevokeAdminSession(id: string) {
+  if (revokingSessionId.value) return;
+  revokingSessionId.value = id;
+  try {
+    await api.revokeAdminSession(id);
+    toast.success(t('adminSessionsRevokedToast'));
+    await Promise.all([loadAdminSessions(), loadAudit(true)]);
+  } catch (err) {
+    if (isUnauthorizedError(err)) return;
+    toast.error(t('errActionFailed', { msg: err instanceof Error ? err.message : t('errNetwork') }));
+  } finally {
+    revokingSessionId.value = null;
+  }
+}
+
+async function handleRevokeOtherAdminSessions() {
+  if (revokingOthers.value) return;
+  revokingOthers.value = true;
+  try {
+    const res = await api.revokeOtherAdminSessions(false);
+    toast.success(t('adminSessionsRevokeOthersToast', { n: res.revoked_count }));
+    await Promise.all([loadAdminSessions(), loadAudit(true)]);
+  } catch (err) {
+    if (isUnauthorizedError(err)) return;
+    toast.error(t('errActionFailed', { msg: err instanceof Error ? err.message : t('errNetwork') }));
+  } finally {
+    revokingOthers.value = false;
   }
 }
 
@@ -332,16 +347,20 @@ async function loadConfig() {
   configLoading.value = true;
   configError.value = '';
   try {
-    const res = await api.getConfig(ctrl.signal);
+    const [cfg, overview] = await Promise.all([
+      api.getConfig(ctrl.signal),
+      api.getOverview(7, ctrl.signal).catch(() => null),
+    ]);
     if (seq !== configSeq) return;
-    configSnap.value = res;
+    configSnap.value = cfg;
+    if (overview?.runtime) {
+      runtimeMeta.value = overview.runtime;
+    }
   } catch (err) {
     if (seq !== configSeq || isAbortError(err) || isUnauthorizedError(err)) return;
     configError.value = err instanceof Error && err.message ? err.message : t('errNetwork');
   } finally {
-    if (seq === configSeq) {
-      configLoading.value = false;
-    }
+    if (seq === configSeq) configLoading.value = false;
   }
 }
 
@@ -429,22 +448,21 @@ watch(autoRefresh, (enabled) => {
   window.clearInterval(autoRefreshTimer);
   if (enabled) {
     autoRefreshTimer = window.setInterval(() => {
-      if (activeTab.value === 'audit') {
-        void loadAudit(true);
-      }
+      if (activeTab.value === 'audit') void loadAudit(true);
     }, 15_000);
   }
 });
 
 useKeyboardShortcuts({
   onSearch: () => {
-    if (activeTab.value === 'audit') {
-      auditSearchInputRef.value?.focus();
-    }
+    if (activeTab.value === 'audit') auditSearchInputRef.value?.focus();
   },
   onRefresh: () => {
     if (activeTab.value === 'audit') void loadAudit();
-    else if (activeTab.value === 'config') void loadConfig();
+    else if (activeTab.value === 'config') {
+      void loadConfig();
+      void loadAdminSessions();
+    }
   },
   onEscape: () => {
     expandedId.value = null;
@@ -459,7 +477,7 @@ onMounted(() => {
   if (typeof route.query.action === 'string' && route.query.action) {
     auditAction.value = route.query.action;
   }
-  void Promise.all([loadAudit(), loadConfig()]);
+  void Promise.all([loadAudit(), loadConfig(), loadAdminSessions()]);
 });
 
 onUnmounted(() => {
@@ -467,6 +485,7 @@ onUnmounted(() => {
   window.clearInterval(autoRefreshTimer);
   auditAbort?.abort();
   configAbort?.abort();
+  sessionsAbort?.abort();
 });
 </script>
 
@@ -474,7 +493,7 @@ onUnmounted(() => {
   <div class="space-y-5">
     <!-- Segmented Tabs -->
     <div
-      class="inline-flex flex-wrap rounded-xl p-1"
+      class="inline-flex flex-wrap rounded-[10px] p-1"
       style="background: var(--fr-surface); border: 1px solid var(--fr-line)"
       role="tablist"
     >
@@ -482,7 +501,7 @@ onUnmounted(() => {
         type="button"
         role="tab"
         :aria-selected="activeTab === 'audit'"
-        class="inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors"
+        class="inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium"
         :style="
           activeTab === 'audit'
             ? 'background: var(--fr-brand-soft); color: var(--fr-brand-on-soft)'
@@ -490,14 +509,14 @@ onUnmounted(() => {
         "
         @click="switchTab('audit')"
       >
-        <Shield class="h-3.5 w-3.5" />
+        <FrIcon name="shield" :size="14" />
         <span>{{ t('tabAudit') }}</span>
       </button>
       <button
         type="button"
         role="tab"
         :aria-selected="activeTab === 'config'"
-        class="inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors"
+        class="inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium"
         :style="
           activeTab === 'config'
             ? 'background: var(--fr-brand-soft); color: var(--fr-brand-on-soft)'
@@ -505,14 +524,14 @@ onUnmounted(() => {
         "
         @click="switchTab('config')"
       >
-        <Settings class="h-3.5 w-3.5" />
+        <FrIcon name="settings" :size="14" />
         <span>{{ t('tabConfig') }}</span>
       </button>
       <button
         type="button"
         role="tab"
         :aria-selected="activeTab === 'mailer'"
-        class="inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-colors"
+        class="inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium"
         :style="
           activeTab === 'mailer'
             ? 'background: var(--fr-brand-soft); color: var(--fr-brand-on-soft)'
@@ -520,7 +539,7 @@ onUnmounted(() => {
         "
         @click="switchTab('mailer')"
       >
-        <Mail class="h-3.5 w-3.5" />
+        <FrIcon name="mail" :size="14" />
         <span>{{ t('tabMailer') }}</span>
       </button>
     </div>
@@ -534,53 +553,52 @@ onUnmounted(() => {
         @retry="loadAudit()"
       />
 
-      <!-- Summary Metric Strip -->
+      <!-- Restrained Summary Metric Strip -->
       <div v-if="auditSummary" class="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div class="fr-card px-4 py-3">
           <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditSummaryTotal') }}</div>
-          <div class="tabular-nums mt-1 text-xl font-semibold" style="color: var(--fr-ink)">
+          <div class="tabular-nums mt-1 text-lg font-semibold" style="color: var(--fr-ink)">
             {{ formatNumber(auditSummary.total_filtered) }}
           </div>
         </div>
         <button
           type="button"
-          class="fr-card fr-card-hover px-4 py-3 text-left"
+          class="fr-card fr-row-hover px-4 py-3 text-left"
           @click="auditStatus = auditStatus === 'ok' ? '' : 'ok'"
         >
           <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditSummaryOk') }}</div>
-          <div class="tabular-nums mt-1 text-xl font-semibold" style="color: var(--fr-success)">
+          <div class="tabular-nums mt-1 text-lg font-semibold" style="color: var(--fr-success)">
             {{ formatNumber(auditSummary.by_status.ok) }}
           </div>
         </button>
         <button
           type="button"
-          class="fr-card fr-card-hover px-4 py-3 text-left"
+          class="fr-card fr-row-hover px-4 py-3 text-left"
           @click="auditStatus = auditStatus === 'warn' ? '' : 'warn'"
         >
           <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditSummaryWarn') }}</div>
-          <div class="tabular-nums mt-1 text-xl font-semibold" style="color: var(--fr-warning)">
+          <div class="tabular-nums mt-1 text-lg font-semibold" style="color: var(--fr-warning)">
             {{ formatNumber(auditSummary.by_status.warn) }}
           </div>
         </button>
         <button
           type="button"
-          class="fr-card fr-card-hover px-4 py-3 text-left"
+          class="fr-card fr-row-hover px-4 py-3 text-left"
           @click="auditStatus = auditStatus === 'error' ? '' : 'error'"
         >
           <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditSummaryError') }}</div>
-          <div class="tabular-nums mt-1 text-xl font-semibold" style="color: var(--fr-danger)">
+          <div class="tabular-nums mt-1 text-lg font-semibold" style="color: var(--fr-danger)">
             {{ formatNumber(auditSummary.by_status.failed + auditSummary.by_status.error) }}
           </div>
         </button>
       </div>
 
-      <!-- Full Audit Filter Toolbar + Table -->
+      <!-- Toolbar & Table -->
       <div class="fr-card overflow-hidden">
         <div class="space-y-3 border-b p-4" style="border-color: var(--fr-line)">
-          <!-- Row 1: Search + Live/Refresh/Export -->
           <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
             <div class="relative flex-1 lg:max-w-md">
-              <Search class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2" style="color: var(--fr-muted)" />
+              <FrIcon name="search" :size="15" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2" style="color: var(--fr-muted)" />
               <input
                 ref="auditSearchInputRef"
                 v-model="auditQuery"
@@ -591,19 +609,18 @@ onUnmounted(() => {
               <button
                 v-if="auditQuery"
                 type="button"
-                class="absolute top-1/2 right-2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded"
-                style="color: var(--fr-muted)"
+                class="fr-btn-ghost absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center"
                 :aria-label="t('clearSearch')"
                 @click="auditQuery = ''"
               >
-                <X class="h-3.5 w-3.5" />
+                <FrIcon name="close" :size="13" />
               </button>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                class="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors"
+                class="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium"
                 :style="
                   autoRefresh
                     ? 'background: var(--fr-success-soft); color: var(--fr-success); border: 1px solid color-mix(in srgb, var(--fr-success) 30%, transparent)'
@@ -611,82 +628,65 @@ onUnmounted(() => {
                 "
                 @click="autoRefresh = !autoRefresh"
               >
-                <Radio class="h-3.5 w-3.5" :class="{ 'animate-pulse': autoRefresh }" />
+                <FrIcon name="radio" :size="13" />
                 <span>{{ autoRefresh ? t('auditAutoRefreshOn') : t('auditAutoRefresh') }}</span>
               </button>
 
               <button
                 type="button"
-                class="fr-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+                class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
                 :disabled="auditLoading"
                 @click="loadAudit()"
               >
-                <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': auditLoading }" />
+                <FrIcon name="refresh" :size="13" :class="{ 'fr-spin': auditLoading }" />
                 <span>{{ t('refresh') }}</span>
               </button>
 
               <button
                 type="button"
-                class="fr-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+                class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
                 :disabled="Boolean(exporting)"
                 @click="handleExport('csv')"
               >
-                <Download class="h-3.5 w-3.5" style="color: var(--fr-brand)" />
+                <FrIcon name="download" :size="13" />
                 <span>{{ exporting === 'csv' ? t('working') : t('auditExportCsv') }}</span>
               </button>
 
               <button
                 type="button"
-                class="fr-btn-secondary inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+                class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
                 :disabled="Boolean(exporting)"
                 @click="handleExport('json')"
               >
-                <Download class="h-3.5 w-3.5" style="color: var(--fr-info)" />
+                <FrIcon name="download" :size="13" />
                 <span>{{ exporting === 'json' ? t('working') : t('auditExportJson') }}</span>
               </button>
             </div>
           </div>
 
-          <!-- Row 2: Dropdown Filters + Reset -->
           <div class="flex flex-wrap items-center gap-2">
-            <select
-              v-model="auditAction"
-              class="fr-input h-8 px-2.5 text-xs font-medium"
-              aria-label="Filter event type"
-            >
+            <select v-model="auditAction" class="fr-input h-8 px-2.5 text-xs font-medium" aria-label="Filter event type">
               <option value="">{{ t('auditFilterAll') }}</option>
               <option v-for="act in availableActions" :key="act" :value="act">
                 {{ formatAuditAction(act) }} ({{ act }})
               </option>
             </select>
 
-            <select
-              v-model="auditActorType"
-              class="fr-input h-8 px-2.5 text-xs font-medium"
-              aria-label="Filter actor type"
-            >
+            <select v-model="auditActorType" class="fr-input h-8 px-2.5 text-xs font-medium" aria-label="Filter actor type">
               <option value="">{{ t('auditActorAll') }}</option>
               <option value="admin">{{ t('auditActorAdmin') }}</option>
               <option value="user">{{ t('auditActorUser') }}</option>
               <option value="system">{{ t('auditActorSystem') }}</option>
             </select>
 
-            <select
-              v-model="auditStatus"
-              class="fr-input h-8 px-2.5 text-xs font-medium"
-              aria-label="Filter status"
-            >
+            <select v-model="auditStatus" class="fr-input h-8 px-2.5 text-xs font-medium" aria-label="Filter status">
               <option value="">{{ t('auditStatusAll') }}</option>
               <option value="ok">{{ t('auditStatusOk') }}</option>
               <option value="warn">{{ t('auditStatusWarn') }}</option>
               <option value="error">{{ t('auditStatusFailed') }}</option>
             </select>
 
-            <select
-              v-model="auditRange"
-              class="fr-input h-8 px-2.5 text-xs font-medium"
-              aria-label="Filter time range"
-            >
+            <select v-model="auditRange" class="fr-input h-8 px-2.5 text-xs font-medium" aria-label="Filter time range">
               <option value="">{{ t('auditRangeAll') }}</option>
               <option value="24h">{{ t('auditRange24h') }}</option>
               <option value="7d">{{ t('auditRange7d') }}</option>
@@ -696,68 +696,35 @@ onUnmounted(() => {
             <button
               v-if="hasActiveAuditFilters"
               type="button"
-              class="fr-btn-ghost inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium"
+              class="fr-btn-ghost inline-flex h-8 items-center gap-1 px-2 text-xs font-medium"
               @click="resetAuditFilters"
             >
-              <X class="h-3 w-3" />
+              <FrIcon name="close" :size="12" />
               <span>{{ t('resetFilters') }}</span>
-            </button>
-          </div>
-
-          <!-- Top Actions Quick Chips -->
-          <div
-            v-if="auditSummary && auditSummary.top_actions.length > 0"
-            class="flex flex-wrap items-center gap-1.5 pt-0.5"
-          >
-            <span class="text-[11px] font-medium" style="color: var(--fr-muted)">
-              {{ t('topActionsLabel') }}:
-            </span>
-            <button
-              v-for="item in auditSummary.top_actions.slice(0, 6)"
-              :key="item.action"
-              type="button"
-              class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors"
-              :style="
-                auditAction === item.action
-                  ? 'background: var(--fr-brand-soft); color: var(--fr-brand-on-soft); border: 1px solid var(--fr-brand-border)'
-                  : 'background: var(--fr-surface-soft); color: var(--fr-muted); border: 1px solid var(--fr-line)'
-              "
-              @click="auditAction = auditAction === item.action ? '' : item.action"
-            >
-              <span>{{ formatAuditAction(item.action) }}</span>
-              <span class="tabular-nums font-mono opacity-80">{{ item.count }}</span>
             </button>
           </div>
         </div>
 
-        <!-- Loading Skeleton -->
         <div v-if="auditLoading && auditEntries.length === 0" class="space-y-2.5 p-5">
           <SkeletonBlock v-for="i in 6" :key="i" height="2.4rem" />
         </div>
 
-        <!-- Empty State -->
         <EmptyState
           v-else-if="auditEntries.length === 0"
-          :icon="Shield"
+          icon-name="shield"
           :title="t('auditEmptyTitle')"
           :description="t('auditEmptyDesc')"
         >
           <template v-if="hasActiveAuditFilters" #action>
-            <button
-              type="button"
-              class="fr-btn-secondary h-8 rounded-lg px-3 text-xs font-medium"
-              @click="resetAuditFilters"
-            >
+            <button type="button" class="fr-btn-secondary h-8 px-3 text-xs font-medium" @click="resetAuditFilters">
               {{ t('resetFilters') }}
             </button>
           </template>
         </EmptyState>
 
-        <!-- Structured Audit List with Expandable Detail Inspector -->
         <div v-else class="fr-divide">
-          <!-- Column Header (Desktop) -->
           <div
-            class="hidden grid-cols-12 gap-3 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider md:grid"
+            class="hidden grid-cols-12 gap-3 px-4 py-2.5 text-[11px] font-medium md:grid"
             style="background: var(--fr-surface-soft); color: var(--fr-muted)"
           >
             <div class="col-span-2">{{ t('auditColTime') }}</div>
@@ -774,44 +741,35 @@ onUnmounted(() => {
               :aria-expanded="expandedId === entry.id"
               @click="toggleExpand(entry.id)"
             >
-              <!-- Time -->
               <div class="tabular-nums flex items-center gap-1.5 md:col-span-2" style="color: var(--fr-muted)">
-                <ChevronDown v-if="expandedId === entry.id" class="h-3.5 w-3.5 shrink-0" />
-                <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 opacity-60" />
+                <FrIcon :name="expandedId === entry.id ? 'chevron-down' : 'chevron-right'" :size="12" class="shrink-0" />
                 <div class="min-w-0">
-                  <div class="font-medium" style="color: var(--fr-ink)">
-                    {{ formatTime(entry.created_at, locale, '') }}
-                  </div>
-                  <div class="text-[10px]">
-                    {{ formatRelativeTime(entry.created_at, locale, '') }}
-                  </div>
+                  <div class="font-medium" style="color: var(--fr-ink)">{{ formatTime(entry.created_at, locale, '') }}</div>
+                  <div class="text-[11px]">{{ formatRelativeTime(entry.created_at, locale, '') }}</div>
                 </div>
               </div>
 
-              <!-- Status -->
               <div class="md:col-span-1">
                 <span
-                  class="inline-flex rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold"
+                  class="inline-flex rounded px-1.5 py-0.5 font-mono text-[11px] font-medium"
                   :style="auditStatusStyle(entry.status)"
                 >
                   {{ entry.status }}
                 </span>
               </div>
 
-              <!-- Actor -->
               <div class="flex min-w-0 items-center gap-1.5 md:col-span-2">
                 <span
-                  class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
-                  :style="actorBadgeStyle(inferActorType(entry))"
+                  class="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium uppercase"
+                  style="background: var(--fr-neutral-badge-bg); color: var(--fr-neutral-badge-ink)"
                 >
                   {{ inferActorType(entry) }}
                 </span>
                 <span class="truncate font-mono text-[11px]" style="color: var(--fr-muted)">
-                  {{ entry.actor }}
+                  {{ maskText(entry.actor) }}
                 </span>
               </div>
 
-              <!-- Localized Human Description + Action Key -->
               <div class="min-w-0 md:col-span-4">
                 <div class="truncate font-medium" style="color: var(--fr-ink)">
                   {{ formatAuditAction(entry.action) }}
@@ -821,19 +779,17 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- Target & Detail Preview -->
               <div class="min-w-0 md:col-span-3">
                 <div v-if="entry.target" class="truncate font-mono text-[11px]" style="color: var(--fr-ink-secondary)">
-                  {{ entry.target }}
+                  {{ maskText(entry.target) }}
                 </div>
                 <div v-if="entry.detail" class="truncate text-[11px]" style="color: var(--fr-muted)">
-                  {{ entry.detail }}
+                  {{ maskText(entry.detail) }}
                 </div>
                 <span v-if="!entry.target && !entry.detail" style="color: var(--fr-muted)">—</span>
               </div>
             </button>
 
-            <!-- Expandable Detail Panel -->
             <div
               v-if="expandedId === entry.id"
               class="border-t px-4 py-3.5 text-xs sm:px-8"
@@ -845,37 +801,37 @@ onUnmounted(() => {
                 </span>
                 <button
                   type="button"
-                  class="fr-btn-secondary inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium"
+                  class="fr-btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium"
                   @click.stop="copyEntryJson(entry)"
                 >
-                  <Copy class="h-3 w-3" />
+                  <FrIcon name="copy" :size="12" />
                   <span>{{ t('auditCopyJson') }}</span>
                 </button>
               </div>
               <dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
                 <div>
-                  <dt class="text-[10px] uppercase" style="color: var(--fr-muted)">{{ t('auditDetailTimestamp') }}</dt>
+                  <dt class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditDetailTimestamp') }}</dt>
                   <dd class="tabular-nums mt-0.5 font-mono">{{ formatDateTimeFull(entry.created_at, locale) }}</dd>
                 </div>
                 <div>
-                  <dt class="text-[10px] uppercase" style="color: var(--fr-muted)">{{ t('auditDetailActor') }}</dt>
-                  <dd class="mt-0.5 font-mono">{{ entry.actor }} ({{ inferActorType(entry) }})</dd>
+                  <dt class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditDetailActor') }}</dt>
+                  <dd class="mt-0.5 font-mono">{{ maskText(entry.actor) }} ({{ inferActorType(entry) }})</dd>
                 </div>
                 <div>
-                  <dt class="text-[10px] uppercase" style="color: var(--fr-muted)">{{ t('auditDetailAction') }}</dt>
+                  <dt class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditDetailAction') }}</dt>
                   <dd class="mt-0.5 font-mono">{{ entry.action }}</dd>
                 </div>
                 <div>
-                  <dt class="text-[10px] uppercase" style="color: var(--fr-muted)">{{ t('auditDetailTarget') }}</dt>
-                  <dd class="mt-0.5 break-all font-mono">{{ entry.target || '—' }}</dd>
+                  <dt class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditDetailTarget') }}</dt>
+                  <dd class="mt-0.5 break-all font-mono">{{ maskText(entry.target) || '—' }}</dd>
                 </div>
                 <div class="sm:col-span-2">
-                  <dt class="text-[10px] uppercase" style="color: var(--fr-muted)">{{ t('auditDetailRaw') }}</dt>
+                  <dt class="text-[11px]" style="color: var(--fr-muted)">{{ t('auditDetailRaw') }}</dt>
                   <dd
                     class="mt-0.5 break-all rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                     style="background: var(--fr-surface); border: 1px solid var(--fr-line)"
                   >
-                    {{ entry.detail || '—' }}
+                    {{ maskText(entry.detail) || '—' }}
                   </dd>
                 </div>
               </dl>
@@ -883,7 +839,6 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Pagination -->
         <PaginationBar
           v-if="auditEntries.length > 0"
           :page="auditPage"
@@ -897,7 +852,7 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- ==================== TAB 2: RUNTIME CONFIG & CHECKLIST ==================== -->
+    <!-- ==================== TAB 2: SECURITY & CONFIG ==================== -->
     <section v-if="activeTab === 'config'" class="space-y-5">
       <ErrorBanner
         v-if="configError"
@@ -906,27 +861,114 @@ onUnmounted(() => {
         @retry="loadConfig"
       />
 
+      <!-- 1. Active Admin Sessions Management Card -->
+      <div class="fr-card p-5" data-testid="admin-sessions-card">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div class="flex items-center gap-2">
+              <FrIcon name="monitor" :size="15" style="color: var(--fr-muted)" />
+              <h2 class="text-sm font-semibold" style="color: var(--fr-ink)">
+                {{ t('adminSessionsTitle') }} ({{ adminSessions.length }})
+              </h2>
+            </div>
+            <p class="mt-0.5 text-xs" style="color: var(--fr-muted)">
+              {{ t('adminSessionsSub') }}
+            </p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="otherAdminSessionCount > 0"
+              type="button"
+              :disabled="revokingOthers"
+              class="fr-btn-danger inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+              @click="handleRevokeOtherAdminSessions"
+            >
+              <FrIcon name="log-out" :size="13" />
+              <span>{{ revokingOthers ? t('working') : t('adminSessionsRevokeOthers') }}</span>
+            </button>
+            <button
+              type="button"
+              class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
+              :disabled="sessionsLoading"
+              @click="loadAdminSessions"
+            >
+              <FrIcon name="refresh" :size="13" :class="{ 'fr-spin': sessionsLoading }" />
+              <span>{{ t('refresh') }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="sessionsLoading && adminSessions.length === 0" class="mt-4">
+          <SkeletonBlock :lines="2" height="2.4rem" />
+        </div>
+        <div
+          v-else-if="adminSessions.length === 0"
+          class="mt-4 rounded-lg py-6 text-center text-xs"
+          style="background: var(--fr-surface-soft); color: var(--fr-muted)"
+        >
+          {{ t('adminSessionsEmpty') }}
+        </div>
+        <div v-else class="mt-4 space-y-2">
+          <div
+            v-for="sess in adminSessions"
+            :key="sess.id"
+            class="flex flex-col justify-between gap-2 rounded-[10px] px-3.5 py-2.5 text-xs sm:flex-row sm:items-center"
+            style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line)"
+          >
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono font-medium" style="color: var(--fr-ink)">{{ sess.ip || '127.0.0.1' }}</span>
+                <span
+                  v-if="sess.is_current"
+                  class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                  style="background: var(--fr-brand-soft); color: var(--fr-brand-on-soft)"
+                >
+                  {{ t('adminSessionsCurrent') }}
+                </span>
+              </div>
+              <div class="mt-0.5 truncate text-[11px]" style="color: var(--fr-muted)">
+                {{ sess.user_agent || 'Browser' }}
+              </div>
+            </div>
+            <div class="flex shrink-0 items-center gap-3">
+              <div class="tabular-nums text-right text-[11px]" style="color: var(--fr-muted)">
+                <div>{{ t('adminSessionsLastSeen') }}: {{ formatRelativeTime(sess.last_seen_at, locale, '') }}</div>
+                <div>{{ t('adminSessionsExpires') }}: {{ formatTime(sess.expires_at, locale, '') }}</div>
+              </div>
+              <button
+                type="button"
+                :disabled="revokingSessionId === sess.id"
+                class="fr-btn-secondary inline-flex h-7 items-center px-2.5 text-xs font-medium"
+                @click="handleRevokeAdminSession(sess.id)"
+              >
+                {{ t('adminSessionsRevoke') }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div v-if="configLoading && !configSnap" class="space-y-4">
-        <SkeletonBlock height="10rem" />
+        <SkeletonBlock height="9rem" />
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <SkeletonBlock height="12rem" />
-          <SkeletonBlock height="12rem" />
+          <SkeletonBlock height="11rem" />
+          <SkeletonBlock height="11rem" />
         </div>
       </div>
 
       <template v-else-if="configSnap">
-        <!-- Structured Security & Readiness Checklist -->
+        <!-- 2. 10-Item Security Baseline Checklist -->
         <div v-if="configSnap.checklist && configSnap.checklist.length > 0" class="fr-card p-5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              <ShieldCheck class="h-4 w-4" style="color: var(--fr-brand)" />
+              <FrIcon name="shield" :size="15" style="color: var(--fr-brand)" />
               <h2 class="text-sm font-semibold" style="color: var(--fr-ink)">
                 {{ t('checklistTitle') }}
               </h2>
             </div>
             <div class="flex items-center gap-2">
               <span
-                class="tabular-nums rounded-full px-2.5 py-1 text-xs font-semibold"
+                class="tabular-nums rounded-full px-2.5 py-0.5 text-xs font-medium"
                 :style="
                   checklistPassCount === configSnap.checklist.length
                     ? 'background: var(--fr-success-soft); color: var(--fr-success)'
@@ -937,11 +979,11 @@ onUnmounted(() => {
               </span>
               <button
                 type="button"
-                class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium"
+                class="fr-btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
                 :disabled="configLoading"
                 @click="loadConfig"
               >
-                <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': configLoading }" />
+                <FrIcon name="refresh" :size="13" :class="{ 'fr-spin': configLoading }" />
                 <span>{{ t('refresh') }}</span>
               </button>
             </div>
@@ -951,27 +993,24 @@ onUnmounted(() => {
             <div
               v-for="item in configSnap.checklist"
               :key="item.id"
-              class="flex items-start justify-between gap-3 rounded-xl p-3 text-xs"
-              style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line)"
+              class="flex items-start justify-between gap-3 rounded-[10px] p-3 text-xs"
+              :style="
+                item.status === 'pass'
+                  ? 'background: var(--fr-surface-soft); border: 1px solid var(--fr-line)'
+                  : item.status === 'warn'
+                    ? 'background: var(--fr-warning-soft); border: 1px solid color-mix(in srgb, var(--fr-warning) 28%, transparent)'
+                    : 'background: var(--fr-danger-soft); border: 1px solid color-mix(in srgb, var(--fr-danger) 28%, transparent)'
+              "
             >
-              <div class="flex min-w-0 items-start gap-2.5">
-                <CheckCircle2
-                  v-if="item.status === 'pass'"
-                  class="mt-0.5 h-4 w-4 shrink-0"
-                  style="color: var(--fr-success)"
-                />
-                <AlertTriangle
-                  v-else-if="item.status === 'warn'"
-                  class="mt-0.5 h-4 w-4 shrink-0"
-                  style="color: var(--fr-warning)"
-                />
-                <XCircle
-                  v-else
-                  class="mt-0.5 h-4 w-4 shrink-0"
-                  style="color: var(--fr-danger)"
+              <div class="flex min-w-0 items-start gap-2">
+                <FrIcon
+                  :name="item.status === 'pass' ? 'check-circle' : item.status === 'warn' ? 'alert-triangle' : 'x-circle'"
+                  :size="14"
+                  class="mt-0.5 shrink-0"
+                  :style="{ color: checklistTone(item.status).fg }"
                 />
                 <div class="min-w-0">
-                  <div class="font-semibold" style="color: var(--fr-ink)">
+                  <div class="font-medium" style="color: var(--fr-ink)">
                     {{ formatChecklistTitle(item.id) }}
                   </div>
                   <div class="mt-0.5 text-[11px] leading-relaxed" style="color: var(--fr-muted)">
@@ -981,15 +1020,12 @@ onUnmounted(() => {
               </div>
               <div class="flex shrink-0 flex-col items-end gap-1">
                 <span
-                  class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                  :style="{
-                    background: checklistTone(item.status).bg,
-                    color: checklistTone(item.status).fg,
-                  }"
+                  class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                  :style="{ background: checklistTone(item.status).bg, color: checklistTone(item.status).fg }"
                 >
                   {{ checklistTone(item.status).label }}
                 </span>
-                <span v-if="item.value" class="font-mono text-[10px]" style="color: var(--fr-muted)">
+                <span v-if="item.value" class="font-mono text-[11px]" style="color: var(--fr-muted)">
                   {{ item.value }}
                 </span>
               </div>
@@ -999,14 +1035,25 @@ onUnmounted(() => {
 
         <p class="text-xs" style="color: var(--fr-muted)">{{ t('configReadonlyHint') }}</p>
 
-        <!-- Grouped Config Cards -->
+        <!-- 3. Runtime & Build Info + Config Cards -->
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <!-- Runtime -->
+          <!-- Runtime & Build Info -->
           <div class="fr-card p-5">
             <h3 class="text-xs font-semibold uppercase tracking-wide" style="color: var(--fr-muted)">
               {{ t('configRuntime') }}
             </h3>
             <dl class="mt-3 space-y-2.5 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <dt style="color: var(--fr-muted)">Version</dt>
+                <dd class="tabular-nums font-mono font-medium">
+                  v{{ configSnap.runtime.version }}
+                  <span v-if="runtimeMeta?.go_version" style="color: var(--fr-muted)"> · {{ runtimeMeta.go_version }}</span>
+                </dd>
+              </div>
+              <div v-if="runtimeMeta" class="flex items-center justify-between gap-2">
+                <dt style="color: var(--fr-muted)">{{ t('uptimeLabel') }}</dt>
+                <dd class="tabular-nums font-mono font-medium">{{ formatUptime(runtimeMeta.uptime_sec, locale) }}</dd>
+              </div>
               <div class="flex items-center justify-between gap-2">
                 <dt style="color: var(--fr-muted)">APP_ENV</dt>
                 <dd class="font-mono font-medium">{{ configSnap.runtime.env }}</dd>
@@ -1018,11 +1065,11 @@ onUnmounted(() => {
                   <button
                     v-if="configSnap.runtime.public_url"
                     type="button"
-                    class="fr-btn-ghost inline-flex h-6 w-6 shrink-0 items-center justify-center rounded"
+                    class="fr-btn-ghost inline-flex h-6 w-6 shrink-0 items-center justify-center"
                     :aria-label="t('copy')"
                     @click="copyValue(configSnap.runtime.public_url)"
                   >
-                    <Copy class="h-3 w-3" />
+                    <FrIcon name="copy" :size="12" />
                   </button>
                 </dd>
               </div>
@@ -1032,11 +1079,11 @@ onUnmounted(() => {
                   <span class="font-mono font-medium">{{ configSnap.runtime.http_addr }}</span>
                   <button
                     type="button"
-                    class="fr-btn-ghost inline-flex h-6 w-6 shrink-0 items-center justify-center rounded"
+                    class="fr-btn-ghost inline-flex h-6 w-6 shrink-0 items-center justify-center"
                     :aria-label="t('copy')"
                     @click="copyValue(configSnap.runtime.http_addr)"
                   >
-                    <Copy class="h-3 w-3" />
+                    <FrIcon name="copy" :size="12" />
                   </button>
                 </dd>
               </div>
@@ -1047,7 +1094,7 @@ onUnmounted(() => {
               <div class="flex items-center justify-between gap-2">
                 <dt style="color: var(--fr-muted)">{{ t('configShowAdminLink') }}</dt>
                 <dd class="font-medium">
-                  {{ configSnap.runtime.show_admin_link === false ? t('configHidden') : t('configVisible') }}
+                  {{ configSnap.runtime.show_admin_link === true ? t('configVisible') : t('configHidden') }}
                 </dd>
               </div>
               <div
@@ -1072,7 +1119,7 @@ onUnmounted(() => {
                   <span
                     v-for="domain in configSnap.runtime.allowed_email_domains"
                     :key="domain"
-                    class="rounded-md px-2 py-0.5 font-mono text-[11px]"
+                    class="rounded px-2 py-0.5 font-mono text-[11px]"
                     style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line); color: var(--fr-ink)"
                   >
                     {{ domain }}
@@ -1216,12 +1263,12 @@ onUnmounted(() => {
                     v-for="origin in configSnap.network.cors_origins"
                     :key="origin"
                     type="button"
-                    class="inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px]"
+                    class="inline-flex max-w-full items-center gap-1 rounded px-2 py-0.5 font-mono text-[11px]"
                     style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line); color: var(--fr-ink)"
                     @click="copyValue(origin)"
                   >
                     <span class="truncate">{{ origin }}</span>
-                    <Copy class="h-2.5 w-2.5 shrink-0 opacity-60" />
+                    <FrIcon name="copy" :size="11" class="shrink-0 opacity-60" />
                   </button>
                 </dd>
                 <dd v-else class="font-mono font-medium" style="color: var(--fr-muted)">{{ t('none') }}</dd>
@@ -1241,7 +1288,7 @@ onUnmounted(() => {
                   <span
                     v-for="cidr in configSnap.network.trusted_proxies"
                     :key="cidr"
-                    class="rounded-md px-2 py-0.5 font-mono text-[11px]"
+                    class="rounded px-2 py-0.5 font-mono text-[11px]"
                     style="background: var(--fr-surface-soft); border: 1px solid var(--fr-line); color: var(--fr-ink)"
                   >
                     {{ cidr }}
@@ -1257,16 +1304,13 @@ onUnmounted(() => {
 
     <!-- ==================== TAB 3: MAILER TEST ==================== -->
     <section v-if="activeTab === 'mailer'" class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      <div class="fr-card p-6 lg:col-span-7">
+      <div class="fr-card p-5 sm:p-6 lg:col-span-7">
         <h2 class="text-sm font-semibold" style="color: var(--fr-ink)">{{ t('mailerTestTitle') }}</h2>
         <p class="mt-1 text-xs leading-relaxed" style="color: var(--fr-muted)">
           {{ t('mailerTestDesc') }}
         </p>
 
-        <div
-          v-if="configSnap"
-          class="fr-card-soft mt-4 grid grid-cols-1 gap-3 px-4 py-3 text-xs sm:grid-cols-3"
-        >
+        <div v-if="configSnap" class="fr-card-soft mt-4 grid grid-cols-1 gap-3 px-4 py-3 text-xs sm:grid-cols-3">
           <div>
             <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('mailerModeLabel') }}</div>
             <div class="mt-0.5 font-mono font-semibold uppercase" style="color: var(--fr-ink)">
@@ -1283,10 +1327,10 @@ onUnmounted(() => {
 
         <div
           v-if="configSnap && isNonProdMailer"
-          class="mt-3 flex items-start gap-2 rounded-xl px-3.5 py-2.5 text-xs leading-relaxed"
+          class="mt-3 flex items-start gap-2 rounded-lg px-3 py-2.5 text-xs leading-relaxed"
           style="background: var(--fr-warning-soft); color: var(--fr-warning)"
         >
-          <Info class="mt-0.5 h-4 w-4 shrink-0" />
+          <FrIcon name="info" :size="14" class="mt-0.5 shrink-0" />
           <span>{{ t('mailerConsoleNote', { mode: configSnap.mailer.mode }) }}</span>
         </div>
 
@@ -1294,22 +1338,22 @@ onUnmounted(() => {
           <label for="mailer-test-email" class="block text-xs font-medium" style="color: var(--fr-ink-secondary)">
             {{ t('mailerToLabel') }}
           </label>
-          <div class="flex flex-col gap-2.5 sm:flex-row">
+          <div class="flex flex-col gap-2 sm:flex-row">
             <input
               id="mailer-test-email"
               v-model="testEmail"
               type="email"
               required
-              class="fr-input h-10 flex-1 px-3.5 text-sm"
+              class="fr-input h-9 flex-1 px-3 text-xs"
               :placeholder="t('mailerToPlaceholder')"
               @input="emailValidationError = ''"
             />
             <button
               type="submit"
               :disabled="sendingMail || !testEmail.trim()"
-              class="fr-btn-primary inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl px-5 text-xs font-medium"
+              class="fr-btn-primary inline-flex h-9 shrink-0 items-center justify-center gap-1.5 px-4 text-xs font-medium"
             >
-              <Send class="h-3.5 w-3.5" />
+              <FrIcon name="send" :size="13" />
               <span>{{ sendingMail ? t('mailerSending') : t('mailerSendBtn') }}</span>
             </button>
           </div>
@@ -1318,29 +1362,26 @@ onUnmounted(() => {
           </p>
         </form>
 
-        <!-- Diagnostic Result Card -->
         <div
           v-if="mailResult"
-          class="mt-5 rounded-xl p-4 text-xs"
+          class="mt-4 rounded-[10px] p-4 text-xs"
           :style="
             mailResult.ok
-              ? 'background: var(--fr-success-soft); color: var(--fr-success); border: 1px solid color-mix(in srgb, var(--fr-success) 25%, transparent)'
-              : 'background: var(--fr-danger-soft); color: var(--fr-danger); border: 1px solid color-mix(in srgb, var(--fr-danger) 25%, transparent)'
+              ? 'background: var(--fr-success-soft); color: var(--fr-success)'
+              : 'background: var(--fr-danger-soft); color: var(--fr-danger)'
           "
           role="status"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2 font-semibold">
-              <CheckCircle2 v-if="mailResult.ok" class="h-4 w-4 shrink-0" />
-              <AlertCircle v-else class="h-4 w-4 shrink-0" />
+            <div class="flex items-center gap-2 font-medium">
+              <FrIcon :name="mailResult.ok ? 'check-circle' : 'alert-circle'" :size="14" class="shrink-0" />
               <span>{{ mailResult.text }}</span>
             </div>
             <span
               v-if="typeof mailResult.latencyMs === 'number'"
-              class="tabular-nums inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
+              class="tabular-nums rounded-full px-2 py-0.5 font-mono text-[11px] font-medium"
               style="background: var(--fr-surface); color: var(--fr-ink)"
             >
-              <Clock class="h-3 w-3" />
               {{ t('mailerLatency', { ms: mailResult.latencyMs }) }}
             </span>
           </div>
@@ -1350,38 +1391,25 @@ onUnmounted(() => {
             class="mt-3 rounded-lg p-3"
             style="background: var(--fr-surface); color: var(--fr-ink); border: 1px solid var(--fr-line)"
           >
-            <div class="text-[11px] font-semibold uppercase tracking-wide" style="color: var(--fr-muted)">
-              {{ t('mailerDiagTitle') }}
-            </div>
-            <dl class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px]">
-              <div>
-                <span style="color: var(--fr-muted)">mode: </span>
-                <span>{{ mailResult.diagnostics.mode }}</span>
-              </div>
-              <div>
-                <span style="color: var(--fr-muted)">tls: </span>
-                <span>{{ mailResult.diagnostics.tls_mode || '—' }}</span>
-              </div>
+            <div class="text-[11px] font-medium" style="color: var(--fr-muted)">{{ t('mailerDiagTitle') }}</div>
+            <dl class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px]">
+              <div><span style="color: var(--fr-muted)">mode: </span>{{ mailResult.diagnostics.mode }}</div>
+              <div><span style="color: var(--fr-muted)">tls: </span>{{ mailResult.diagnostics.tls_mode || '—' }}</div>
               <div v-if="mailResult.diagnostics.smtp_host">
-                <span style="color: var(--fr-muted)">host: </span>
-                <span>{{ mailResult.diagnostics.smtp_host }}:{{ mailResult.diagnostics.smtp_port }}</span>
+                <span style="color: var(--fr-muted)">host: </span>{{ mailResult.diagnostics.smtp_host }}:{{ mailResult.diagnostics.smtp_port }}
               </div>
               <div>
-                <span style="color: var(--fr-muted)">auth: </span>
-                <span>{{ mailResult.diagnostics.auth_configured ? t('secretConfigured') : t('secretNotSet') }}</span>
+                <span style="color: var(--fr-muted)">auth: </span>{{ mailResult.diagnostics.auth_configured ? t('secretConfigured') : t('secretNotSet') }}
               </div>
             </dl>
           </div>
         </div>
       </div>
 
-      <!-- Troubleshooting Tips Card -->
-      <div class="fr-card p-6 lg:col-span-5">
+      <div class="fr-card p-5 sm:p-6 lg:col-span-5">
         <div class="flex items-center gap-2">
-          <Info class="h-4 w-4" style="color: var(--fr-brand)" />
-          <h3 class="text-sm font-semibold" style="color: var(--fr-ink)">
-            {{ t('mailerTipsTitle') }}
-          </h3>
+          <FrIcon name="info" :size="15" style="color: var(--fr-muted)" />
+          <h3 class="text-sm font-semibold" style="color: var(--fr-ink)">{{ t('mailerTipsTitle') }}</h3>
         </div>
         <ul class="mt-3 space-y-2.5 text-xs leading-relaxed" style="color: var(--fr-muted)">
           <li class="flex items-start gap-2">

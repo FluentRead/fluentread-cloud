@@ -1,56 +1,74 @@
 <script setup lang="ts">
-import { ArrowRight, CloudOff, KeyRound, Lock } from 'lucide-vue-next';
+import { ref } from 'vue';
+import FrIcon from '@/components/FrIcon.vue';
 import { useI18n } from '@/lib/i18n';
 
 const { t } = useI18n();
+const showCryptoTip = ref(false);
 </script>
 
 <template>
-  <div class="fr-card-soft px-4 py-4 sm:px-6">
-    <div class="flex flex-col items-center justify-between gap-3 sm:flex-row sm:gap-2">
-      <!-- Step 1: Local Salt & Key -->
-      <div class="flex items-center gap-3">
-        <div
-          class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+  <div class="fr-card-soft relative px-4 py-3.5 sm:px-5">
+    <div class="flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-center sm:gap-2">
+      <!-- Node 1: Local Encryption -->
+      <div class="flex items-center gap-2.5">
+        <span
+          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
           style="background: var(--fr-surface); border: 1px solid var(--fr-line); color: var(--fr-ink)"
         >
-          <KeyRound class="h-4 w-4" style="color: var(--fr-brand)" />
-        </div>
-        <div class="min-w-0">
-          <div class="text-xs font-semibold" style="color: var(--fr-ink)">{{ t('zkStep1Title') }}</div>
-          <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('zkStep1Sub') }}</div>
-        </div>
+          <FrIcon name="key" :size="15" />
+        </span>
+        <span class="text-xs font-medium" style="color: var(--fr-ink)">{{ t('zkNode1') }}</span>
       </div>
 
-      <ArrowRight class="zk-arrow-pulse hidden h-4 w-4 shrink-0 sm:block" style="color: var(--fr-muted)" />
+      <FrIcon name="arrow-right" :size="14" class="zk-arrow-pulse hidden shrink-0 sm:inline-block" style="color: var(--fr-muted)" />
 
-      <!-- Step 2: Ciphertext -->
-      <div class="flex items-center gap-3">
-        <div
-          class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+      <!-- Node 2: Ciphertext Transit -->
+      <div class="flex items-center gap-2.5">
+        <span
+          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
           style="background: var(--fr-brand-soft); border: 1px solid var(--fr-brand-border); color: var(--fr-brand)"
         >
-          <Lock class="h-4 w-4" />
-        </div>
-        <div class="min-w-0">
-          <div class="text-xs font-semibold" style="color: var(--fr-ink)">{{ t('zkStep2Title') }}</div>
-          <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('zkStep2Sub') }}</div>
-        </div>
+          <FrIcon name="lock" :size="15" />
+        </span>
+        <span class="text-xs font-medium" style="color: var(--fr-ink)">{{ t('zkNode2') }}</span>
       </div>
 
-      <ArrowRight class="zk-arrow-pulse hidden h-4 w-4 shrink-0 sm:block" style="color: var(--fr-muted)" />
+      <FrIcon name="arrow-right" :size="14" class="zk-arrow-pulse hidden shrink-0 sm:inline-block" style="color: var(--fr-muted)" />
 
-      <!-- Step 3: Blind Cloud -->
-      <div class="flex items-center gap-3">
-        <div
-          class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+      <!-- Node 3: Blind Cloud -->
+      <div class="flex items-center gap-2.5">
+        <span
+          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
           style="background: var(--fr-surface); border: 1px solid var(--fr-line); color: var(--fr-muted)"
         >
-          <CloudOff class="h-4 w-4" />
-        </div>
-        <div class="min-w-0">
-          <div class="text-xs font-semibold" style="color: var(--fr-ink)">{{ t('zkStep3Title') }}</div>
-          <div class="text-[11px]" style="color: var(--fr-muted)">{{ t('zkStep3Sub') }}</div>
+          <FrIcon name="cloud-off" :size="15" />
+        </span>
+        <span class="text-xs font-medium" style="color: var(--fr-ink)">{{ t('zkNode3') }}</span>
+      </div>
+
+      <!-- Compact ? Crypto Parameters Tooltip -->
+      <div
+        class="relative self-end sm:self-center"
+        @mouseenter="showCryptoTip = true"
+        @mouseleave="showCryptoTip = false"
+      >
+        <button
+          type="button"
+          class="fr-btn-ghost inline-flex h-7 w-7 items-center justify-center"
+          :aria-label="t('portalCryptoTooltip')"
+          :aria-expanded="showCryptoTip"
+          @click="showCryptoTip = !showCryptoTip"
+        >
+          <FrIcon name="help-circle" :size="15" />
+        </button>
+        <div
+          v-if="showCryptoTip"
+          role="tooltip"
+          class="absolute right-0 bottom-full z-20 mb-2 w-60 rounded-lg px-3 py-2 font-mono text-[11px] leading-relaxed"
+          style="background: var(--fr-surface-elevated); border: 1px solid var(--fr-line-strong); box-shadow: var(--fr-shadow-md); color: var(--fr-ink)"
+        >
+          {{ t('portalCryptoTooltip') }}
         </div>
       </div>
     </div>
