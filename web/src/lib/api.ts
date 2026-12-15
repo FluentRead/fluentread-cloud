@@ -3,11 +3,13 @@ import { ref } from 'vue';
 export class ApiError extends Error {
   status: number;
   code: string;
+  details?: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -71,16 +73,28 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!resp.ok) {
     const code = data?.error?.code ?? 'HTTP_ERROR';
     const message = data?.error?.message ?? `Request failed (${resp.status})`;
+    const details =
+      data?.error?.details && typeof data.error.details === 'object'
+        ? (data.error.details as Record<string, unknown>)
+        : undefined;
     if (resp.status === 401 && shouldTriggerUnauthorizedRedirect(path)) {
       unauthorizedHandler?.();
     }
-    throw new ApiError(resp.status, code, message);
+    throw new ApiError(resp.status, code, message, details);
   }
   return data as T;
 }
 
 export type UserStatus = 'active' | 'suspended';
 export type UserFilter = '' | 'active' | 'suspended' | 'near_quota' | 'uninit';
+export type UserSort =
+  | 'storage_desc'
+  | 'storage_asc'
+  | 'last_active_desc'
+  | 'created_desc'
+  | 'snapshots_desc';
+export type AnalyticsWindowDays = 7 | 14 | 30;
+export type AuditActorType = '' | 'admin' | 'user' | 'system';
 
 export interface PublicInfo {
   status: string;
@@ -88,6 +102,9 @@ export interface PublicInfo {
   version: string;
   env: string;
   public_url: string;
+  uptime_sec?: number;
+  docs_url?: string;
+  homepage_url?: string;
   admin_enabled: boolean;
   show_admin_link?: boolean;
   registration_mode?: string;
@@ -115,6 +132,46 @@ export interface AdminTopConsumer {
   slot_count: number;
   snapshot_count: number;
   vault_version: number;
+  utilization_pct?: number;
+  status?: UserStatus;
+}
+
+export interface DailyTrendPoint {
+  date: string;
+  new_users: number;
+  logins: number;
+  sync_uploads: number;
+  audit_ok: number;
+  audit_warn: number;
+  audit_error: number;
+}
+
+export interface QuotaBucket {
+  bucket: string;
+  min_pct: number;
+  max_pct: number;
+  user_count: number;
+  total_bytes: number;
+}
+
+export interface AdminAnalytics {
+  days: number;
+  generated_at: string;
+  active_users: {
+    d1: number;
+    d7: number;
+    d30: number;
+  };
+  trends: DailyTrendPoint[];
+  quota_buckets: QuotaBucket[];
+  audit_summary_window: {
+    total: number;
+    ok: number;
+    warn: number;
+    error: number;
+    error_rate_pct: number;
+    top_actions: Array<{ action: string; count: number }>;
+  };
 }
 
 export interface AdminOverview {
@@ -123,6 +180,11 @@ export interface AdminOverview {
     suspended_users?: number;
     initialized_vaults: number;
     active_sessions: number;
+    active_users_24h?: number;
+    active_users_7d?: number;
+    active_users_30d?: number;
+    audit_events_24h?: number;
+    audit_errors_24h?: number;
     total_active_bytes: number;
     total_snapshot_bytes: number;
     total_storage_bytes: number;
@@ -134,6 +196,13 @@ export interface AdminOverview {
     db_wal_bytes?: number;
     db_shm_bytes?: number;
     db_freelist_bytes?: number;
+    db_page_size?: number;
+    db_page_count?: number;
+    db_freelist_count?: number;
+    table_row_counts?: Record<string, number>;
+    last_gc_at?: string | null;
+    last_checkpoint_at?: string | null;
+    last_backup_at?: string | null;
     max_users?: number;
     max_total_storage_bytes?: number;
     top_consumers: AdminTopConsumer[];
@@ -160,6 +229,7 @@ export interface AdminOverview {
     janitor_interval_m: number;
     mailer_production: boolean;
   };
+  analytics?: AdminAnalytics;
 }
 
 export interface AdminUserSummary {
@@ -176,10 +246,23 @@ export interface AdminUserSummary {
   total_bytes: number;
   effective_quota_bytes: number;
   custom_quota_bytes: number | null;
+  quota_utilization_pct?: number;
   slot_count: number;
   snapshot_count: number;
   active_sessions: number;
   last_sync_at: string | null;
+  last_active_at?: string | null;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  created_at: string;
+  actor: string;
+  actor_type?: string;
+  action: string;
+  target: string;
+  status: string;
+  detail: string;
 }
 
 export interface AdminUserDetail {
@@ -213,6 +296,25 @@ export interface AdminUserDetail {
     last_used_at: string;
     expires_at: string;
   }>;
+  recent_audit?: AuditLogEntry[];
+}
+
+export interface DBSizeStats {
+  db_main_bytes: number;
+  db_wal_bytes: number;
+  db_shm_bytes?: number;
+  db_file_bytes: number;
+  db_freelist_bytes?: number;
+}
+
+export interface PurgeStats {
+  otp_challenges_deleted: number;
+  sessions_deleted: number;
+  refresh_tokens_deleted: number;
+  idempotency_keys_deleted: number;
+  grace_tokens_scrubbed: number;
+  audit_logs_deleted: number;
+  admin_revoked_deleted?: number;
 }
 
 export interface AdminStorageStats {
@@ -240,7 +342,43 @@ export interface AdminStorageStats {
     expired_refresh_tokens: number;
     expired_idempotency_keys: number;
     old_audit_logs: number;
+    expired_grace_tokens?: number;
+    expired_admin_revoked?: number;
+    total_rows?: number;
+    estimated_reclaim_bytes?: number;
   };
+  sqlite?: {
+    journal_mode: string;
+    page_size: number;
+    page_count: number;
+    freelist_count: number;
+    secure_delete: boolean;
+    file_backed: boolean;
+  };
+  table_row_counts?: Record<string, number>;
+  maintenance?: {
+    last_gc_at: string | null;
+    last_checkpoint_at: string | null;
+    last_backup_at: string | null;
+    estimated_backup_bytes: number;
+  };
+}
+
+export interface GCPreviewResult {
+  dry_run: true;
+  reclaimed: PurgeStats;
+  total_rows: number;
+  estimated_reclaim_bytes: number;
+  checked_at: string;
+}
+
+export interface GCRunResult {
+  dry_run?: boolean;
+  reclaimed: PurgeStats;
+  total_rows?: number;
+  ran_at: string;
+  db_sizes_before?: DBSizeStats;
+  db_sizes_after?: DBSizeStats;
 }
 
 export interface CheckpointResult {
@@ -250,16 +388,38 @@ export interface CheckpointResult {
   db_file_bytes: number;
   db_freelist_bytes?: number;
   ran_at: string;
+  before?: DBSizeStats;
+  after?: DBSizeStats;
+  reclaimed_wal_bytes?: number;
 }
 
-export interface AuditLogEntry {
-  id: number;
-  created_at: string;
-  actor: string;
-  action: string;
-  target: string;
-  status: string;
+export interface AuditListSummary {
+  total_filtered: number;
+  by_status: {
+    ok: number;
+    warn: number;
+    failed: number;
+    error: number;
+  };
+  top_actions: Array<{ action: string; count: number }>;
+  available_actions: string[];
+}
+
+export interface AuditListResponse {
+  entries: AuditLogEntry[];
+  total: number;
+  page: number;
+  limit: number;
+  has_more?: boolean;
+  summary?: AuditListSummary;
+}
+
+export interface SecurityChecklistItem {
+  id: string;
+  category: string;
+  status: 'pass' | 'warn' | 'fail';
   detail: string;
+  value: string;
 }
 
 export interface AdminConfigSnapshot {
@@ -268,6 +428,8 @@ export interface AdminConfigSnapshot {
     version: string;
     site_name: string;
     public_url: string;
+    docs_url?: string;
+    homepage_url?: string;
     http_addr: string;
     db_dsn_kind: string;
     janitor_interval_m: number;
@@ -313,9 +475,49 @@ export interface AdminConfigSnapshot {
     otp_pepper_is_dev: boolean;
     admin_token_configured: boolean;
   };
+  checklist?: SecurityChecklistItem[];
+}
+
+export interface MailerDiagnostics {
+  mode: string;
+  from: string;
+  smtp_host?: string;
+  smtp_port?: number;
+  tls_mode?: string;
+  auth_configured?: boolean;
+}
+
+export interface MailerTestResponse {
+  sent: boolean;
+  mailer_mode: string;
+  to: string;
+  latency_ms?: number;
+  tested_at?: string;
+  diagnostics?: MailerDiagnostics;
 }
 
 export const BACKUP_DOWNLOAD_URL = '/api/admin/maintenance/backup';
+
+async function downloadAttachment(url: string, fallbackName: string, signal?: AbortSignal): Promise<{ blob: Blob; filename: string }> {
+  const resp = await fetch(url, {
+    credentials: 'same-origin',
+    signal,
+  });
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => null);
+    const code = data?.error?.code ?? 'HTTP_ERROR';
+    const message = data?.error?.message ?? `Download failed (${resp.status})`;
+    if (resp.status === 401) {
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(resp.status, code, message);
+  }
+  const disposition = resp.headers.get('Content-Disposition') ?? '';
+  const match = disposition.match(/filename="?([^";\n]+)"?/i);
+  const filename = match?.[1] || fallbackName;
+  const blob = await resp.blob();
+  return { blob, filename };
+}
 
 export const api = {
   getPublicInfo: async (signal?: AbortSignal) => {
@@ -330,18 +532,27 @@ export const api = {
       body: JSON.stringify({ token }),
     }),
   logout: () => request<void>('/api/admin/logout', { method: 'POST' }),
-  getOverview: async (signal?: AbortSignal) => {
-    const res = await request<AdminOverview>('/api/admin/overview', { signal });
+  getOverview: async (days: AnalyticsWindowDays = 14, signal?: AbortSignal) => {
+    const res = await request<AdminOverview>(`/api/admin/overview?days=${days}`, { signal });
     updateSiteName(res.runtime?.site_name);
     return res;
   },
+  getAnalytics: (days: AnalyticsWindowDays = 14, signal?: AbortSignal) =>
+    request<AdminAnalytics>(`/api/admin/analytics?days=${days}`, { signal }),
   listUsers: (
-    params: { q?: string; filter?: UserFilter; page?: number; limit?: number },
+    params: {
+      q?: string;
+      filter?: UserFilter;
+      sort?: UserSort;
+      page?: number;
+      limit?: number;
+    },
     signal?: AbortSignal,
   ) => {
     const sp = new URLSearchParams();
     if (params.q) sp.set('q', params.q);
     if (params.filter) sp.set('filter', params.filter);
+    if (params.sort) sp.set('sort', params.sort);
     if (params.page) sp.set('page', String(params.page));
     if (params.limit) sp.set('limit', String(params.limit));
     return request<{
@@ -349,6 +560,8 @@ export const api = {
       total: number;
       page: number;
       limit: number;
+      has_more?: boolean;
+      sort?: string;
       default_quota: number;
     }>(`/api/admin/users?${sp.toString()}`, { signal });
   },
@@ -391,53 +604,64 @@ export const api = {
   deleteUser: (id: string) =>
     request<void>(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getStorage: (signal?: AbortSignal) => request<AdminStorageStats>('/api/admin/storage', { signal }),
+  previewGC: (signal?: AbortSignal) =>
+    request<GCPreviewResult>('/api/admin/maintenance/gc/preview', { signal }),
   runGC: () =>
-    request<{
-      reclaimed: {
-        otp_challenges_deleted: number;
-        sessions_deleted: number;
-        refresh_tokens_deleted: number;
-        idempotency_keys_deleted: number;
-        grace_tokens_scrubbed: number;
-        audit_logs_deleted: number;
-        admin_revoked_deleted?: number;
-      };
-      ran_at: string;
-    }>('/api/admin/maintenance/gc', { method: 'POST' }),
+    request<GCRunResult>('/api/admin/maintenance/gc', { method: 'POST' }),
   checkpointWAL: () =>
     request<CheckpointResult>('/api/admin/maintenance/checkpoint', { method: 'POST' }),
-  downloadBackup: async (signal?: AbortSignal): Promise<{ blob: Blob; filename: string }> => {
-    const resp = await fetch(BACKUP_DOWNLOAD_URL, {
-      credentials: 'same-origin',
-      signal,
-    });
-    if (!resp.ok) {
-      const data = await resp.json().catch(() => null);
-      const code = data?.error?.code ?? 'HTTP_ERROR';
-      const message = data?.error?.message ?? `Backup failed (${resp.status})`;
-      if (resp.status === 401) {
-        unauthorizedHandler?.();
-      }
-      throw new ApiError(resp.status, code, message);
-    }
-    const disposition = resp.headers.get('Content-Disposition') ?? '';
-    const match = disposition.match(/filename="?([^";\n]+)"?/i);
-    const filename = match?.[1] || 'fluentread-cloud-backup.db';
-    const blob = await resp.blob();
-    return { blob, filename };
-  },
+  downloadBackup: (signal?: AbortSignal) =>
+    downloadAttachment(BACKUP_DOWNLOAD_URL, 'fluentread-cloud-backup.db', signal),
   listAudit: (
-    params: { action?: string; status?: string; page?: number; limit?: number },
+    params: {
+      q?: string;
+      actor_type?: AuditActorType;
+      action?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      page?: number;
+      limit?: number;
+    },
     signal?: AbortSignal,
   ) => {
     const sp = new URLSearchParams();
+    if (params.q) sp.set('q', params.q);
+    if (params.actor_type) sp.set('actor_type', params.actor_type);
     if (params.action) sp.set('action', params.action);
     if (params.status) sp.set('status', params.status);
+    if (params.from) sp.set('from', params.from);
+    if (params.to) sp.set('to', params.to);
     if (params.page) sp.set('page', String(params.page));
     if (params.limit) sp.set('limit', String(params.limit));
-    return request<{ entries: AuditLogEntry[]; total: number; page: number; limit: number }>(
-      `/api/admin/audit?${sp.toString()}`,
-      { signal },
+    return request<AuditListResponse>(`/api/admin/audit?${sp.toString()}`, { signal });
+  },
+  exportAudit: (
+    params: {
+      format: 'csv' | 'json';
+      q?: string;
+      actor_type?: AuditActorType;
+      action?: string;
+      status?: string;
+      from?: string;
+      to?: string;
+      limit?: number;
+    },
+    signal?: AbortSignal,
+  ) => {
+    const sp = new URLSearchParams();
+    sp.set('format', params.format);
+    if (params.q) sp.set('q', params.q);
+    if (params.actor_type) sp.set('actor_type', params.actor_type);
+    if (params.action) sp.set('action', params.action);
+    if (params.status) sp.set('status', params.status);
+    if (params.from) sp.set('from', params.from);
+    if (params.to) sp.set('to', params.to);
+    if (params.limit) sp.set('limit', String(params.limit));
+    return downloadAttachment(
+      `/api/admin/audit/export?${sp.toString()}`,
+      `fluentread-audit.${params.format}`,
+      signal,
     );
   },
   getConfig: async (signal?: AbortSignal) => {
@@ -446,7 +670,7 @@ export const api = {
     return res;
   },
   sendTestEmail: (email: string) =>
-    request<{ sent: boolean; mailer_mode: string; to: string }>('/api/admin/mailer/test', {
+    request<MailerTestResponse>('/api/admin/mailer/test', {
       method: 'POST',
       body: JSON.stringify({ email }),
     }),

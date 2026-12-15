@@ -5,6 +5,7 @@ import {
   Activity,
   Database,
   ExternalLink,
+  Keyboard,
   LogOut,
   Menu,
   ShieldCheck,
@@ -69,29 +70,28 @@ onUnmounted(() => {
     <!-- Mobile Backdrop -->
     <div
       v-if="mobileNavOpen"
-      class="fixed inset-0 z-30 bg-black/40 lg:hidden"
+      class="fixed inset-0 z-30 bg-black/45 backdrop-blur-[1px] lg:hidden"
       @click="mobileNavOpen = false"
     />
 
     <!-- Sidebar -->
     <aside
-      class="fixed inset-y-0 left-0 z-40 flex w-60 flex-col border-r transition-transform duration-200 lg:static lg:translate-x-0"
+      class="fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0"
       :class="mobileNavOpen ? 'translate-x-0' : '-translate-x-full'"
       style="background: var(--fr-surface); border-color: var(--fr-line)"
     >
       <!-- Sidebar Brand -->
-      <div class="flex h-16 items-center justify-between border-b px-4" style="border-color: var(--fr-line)">
+      <div class="flex h-16 shrink-0 items-center justify-between border-b px-4" style="border-color: var(--fr-line)">
         <router-link to="/admin" class="flex min-w-0 items-center gap-2.5 no-underline" @click="mobileNavOpen = false">
           <BrandMark size="sm" />
           <div class="min-w-0">
-            <div class="truncate text-sm font-semibold" style="color: var(--fr-ink)">{{ siteName }}</div>
+            <div class="truncate text-sm font-semibold tracking-tight" style="color: var(--fr-ink)">{{ siteName }}</div>
             <div class="truncate text-[11px]" style="color: var(--fr-muted)">{{ t('adminConsole') }}</div>
           </div>
         </router-link>
         <button
           type="button"
-          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg lg:hidden"
-          style="color: var(--fr-muted)"
+          class="fr-btn-ghost inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg lg:hidden"
           aria-label="Close navigation"
           @click="mobileNavOpen = false"
         >
@@ -100,30 +100,43 @@ onUnmounted(() => {
       </div>
 
       <!-- Nav Links -->
-      <nav class="flex-1 space-y-1 p-3" aria-label="Admin Navigation">
-        <router-link
-          v-for="item in navItems"
-          :key="item.name"
-          :to="item.to"
-          class="flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium no-underline transition-colors"
-          :style="
-            route.name === item.name
-              ? 'background: var(--fr-brand-soft); color: var(--fr-brand-on-soft)'
-              : 'color: var(--fr-muted)'
-          "
-          @click="mobileNavOpen = false"
+      <nav class="flex-1 overflow-y-auto p-3" aria-label="Admin Navigation">
+        <div
+          class="mb-2 px-3 text-[10px] font-semibold uppercase tracking-wider"
+          style="color: var(--fr-muted)"
         >
-          <component
-            :is="item.icon"
-            class="h-4 w-4 shrink-0"
-            :style="route.name === item.name ? 'color: var(--fr-brand)' : 'color: var(--fr-muted)'"
-          />
-          <span>{{ item.label }}</span>
-        </router-link>
+          {{ t('navSectionMain') }}
+        </div>
+        <div class="space-y-1">
+          <router-link
+            v-for="item in navItems"
+            :key="item.name"
+            :to="item.to"
+            class="group relative flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium no-underline transition-colors"
+            :style="
+              route.name === item.name
+                ? 'background: var(--fr-brand-soft); color: var(--fr-brand-on-soft)'
+                : 'color: var(--fr-muted)'
+            "
+            @click="mobileNavOpen = false"
+          >
+            <span
+              v-if="route.name === item.name"
+              class="absolute top-2 bottom-2 left-0 w-1 rounded-r-full"
+              style="background: var(--fr-brand)"
+            />
+            <component
+              :is="item.icon"
+              class="h-4 w-4 shrink-0 transition-colors"
+              :style="route.name === item.name ? 'color: var(--fr-brand)' : 'color: var(--fr-muted)'"
+            />
+            <span class="truncate">{{ item.label }}</span>
+          </router-link>
+        </div>
       </nav>
 
       <!-- Zero-Knowledge Boundary Card + Footer Actions -->
-      <div class="space-y-2.5 border-t p-3" style="border-color: var(--fr-line)">
+      <div class="shrink-0 space-y-2.5 border-t p-3" style="border-color: var(--fr-line)">
         <div class="fr-card-soft p-3">
           <div class="flex items-center gap-1.5 text-xs font-semibold" style="color: var(--fr-ink)">
             <ShieldCheck class="h-3.5 w-3.5 shrink-0" style="color: var(--fr-success)" />
@@ -132,6 +145,11 @@ onUnmounted(() => {
           <p class="mt-1 text-[11px] leading-relaxed" style="color: var(--fr-muted)">
             {{ t('sidebarZkDesc') }}
           </p>
+        </div>
+
+        <div class="hidden items-center gap-1.5 px-1 text-[10px] lg:flex" style="color: var(--fr-muted)">
+          <Keyboard class="h-3 w-3 shrink-0 opacity-75" />
+          <span class="truncate">{{ t('sidebarShortcuts') }}</span>
         </div>
 
         <div class="flex items-center gap-1.5">
@@ -158,26 +176,28 @@ onUnmounted(() => {
     <!-- Main Column -->
     <div class="flex min-w-0 flex-1 flex-col">
       <header
-        class="sticky top-0 z-20 flex h-16 items-center justify-between border-b px-4 sm:px-6"
-        style="background: var(--fr-surface); border-color: var(--fr-line)"
+        class="sticky top-0 z-20 flex h-16 items-center justify-between border-b px-4 backdrop-blur-md sm:px-6"
+        style="background: color-mix(in srgb, var(--fr-surface) 92%, transparent); border-color: var(--fr-line)"
       >
-        <div class="flex items-center gap-3">
+        <div class="flex min-w-0 items-center gap-3">
           <button
             type="button"
-            class="fr-btn-secondary inline-flex h-9 w-9 items-center justify-center rounded-lg lg:hidden"
+            class="fr-btn-secondary inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg lg:hidden"
             aria-label="Open navigation"
             @click="mobileNavOpen = true"
           >
             <Menu class="h-4 w-4" />
           </button>
-          <h1 class="text-base font-semibold tracking-tight" style="color: var(--fr-ink)">
-            {{ currentTitle }}
-          </h1>
+          <div class="min-w-0">
+            <h1 class="truncate text-base font-semibold tracking-tight" style="color: var(--fr-ink)">
+              {{ currentTitle }}
+            </h1>
+          </div>
         </div>
         <TopUtilities />
       </header>
 
-      <main class="mx-auto w-full max-w-6xl flex-1 p-4 sm:p-6">
+      <main class="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
         <router-view />
       </main>
     </div>
