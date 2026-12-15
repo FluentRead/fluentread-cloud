@@ -28,7 +28,7 @@ services:
       # OPTIONAL: Set a >=24 char secret (`openssl rand -hex 24`) to enable /admin console.
       # Leave empty to keep /api/admin/* completely disabled.
       ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
-      PORTAL_SHOW_ADMIN_LINK: "${PORTAL_SHOW_ADMIN_LINK:-false}"
+      PUBLIC_SHOW_ADMIN_LINK: "${PUBLIC_SHOW_ADMIN_LINK:-false}"
 
       # Registration policy: open | allowlist | closed (existing users always allowed).
       REGISTRATION_MODE: "${REGISTRATION_MODE:-open}"

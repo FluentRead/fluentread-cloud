@@ -3,6 +3,9 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -155,6 +158,51 @@ func maskEmailForLookup(email string) string {
 		return string(local[:1]) + "***@" + parts[1]
 	}
 	return string(local[:2]) + "***@" + parts[1]
+}
+
+// extractEnvelopeProof safely extracts only non-sensitive schema_version and a heavily
+// truncated hex fingerprint (first 8 hex chars + "..." + last 4 hex chars) of the opaque
+// ciphertext bytes, immediately zeroing the decoded slice in memory.
+func extractEnvelopeProof(payload []byte) (schemaVersion int, cipherFingerprint string) {
+	schemaVersion = 1
+	if len(payload) == 0 {
+		return schemaVersion, ""
+	}
+	var env struct {
+		SchemaVersion int    `json:"schema_version"`
+		CiphertextB64 string `json:"ciphertext_b64"`
+	}
+	if err := json.Unmarshal(payload, &env); err != nil {
+		return schemaVersion, ""
+	}
+	if env.SchemaVersion > 0 {
+		schemaVersion = env.SchemaVersion
+	}
+	b64 := strings.TrimSpace(env.CiphertextB64)
+	if b64 == "" {
+		return schemaVersion, ""
+	}
+	ct, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		ct, err = base64.RawStdEncoding.DecodeString(b64)
+		if err != nil || len(ct) == 0 {
+			return schemaVersion, ""
+		}
+	}
+	defer clear(ct)
+	if len(ct) >= 6 {
+		cipherFingerprint = hex.EncodeToString(ct[:4]) + "..." + hex.EncodeToString(ct[len(ct)-2:])
+	} else {
+		cipherFingerprint = hex.EncodeToString(ct)
+	}
+	return schemaVersion, cipherFingerprint
+}
+
+func sha256Prefix12(shaHex string) string {
+	if len(shaHex) > 12 {
+		return shaHex[:12]
+	}
+	return shaHex
 }
 
 func normalizeAuditBound(raw string, isEnd bool) string {
@@ -1036,15 +1084,42 @@ func (s *SQLiteStore) GetAdminUserDetail(ctx context.Context, userID string, now
 	}
 	detail.User.LastActiveAt = maxTimestampPtr(lastSyncStr, lastSessStr)
 
-	slots, err := loadSlotSummaries(ctx, s.db, userID)
+	// Safe zero-knowledge slot metadata ONLY (never return raw ciphertext, IV, or HKDF salt in admin API).
+	slotRows, err := s.db.QueryContext(ctx,
+		`SELECT slot, vault_version, revision, etag, byte_size, sha256_hex, updated_at, payload
+		 FROM vault_blobs
+		 WHERE user_id = ?
+		 ORDER BY slot ASC`,
+		userID,
+	)
 	if err != nil {
 		return domain.AdminUserDetail{}, err
 	}
-	detail.Slots = slots
+	defer slotRows.Close()
+
+	detail.Slots = make([]domain.AdminSlotMeta, 0)
+	for slotRows.Next() {
+		var (
+			sm      domain.AdminSlotMeta
+			shaHex  string
+			payload []byte
+		)
+		if err := slotRows.Scan(&sm.Slot, &sm.VaultVersion, &sm.Revision, &sm.ETag, &sm.ByteSize, &shaHex, &sm.UpdatedAt, &payload); err != nil {
+			return domain.AdminUserDetail{}, err
+		}
+		sm.SHA256Prefix = sha256Prefix12(shaHex)
+		sm.SchemaVersion, sm.CipherFingerprint = extractEnvelopeProof(payload)
+		sm.IsOpaqueCiphertext = true
+		clear(payload)
+		detail.Slots = append(detail.Slots, sm)
+	}
+	if err := slotRows.Err(); err != nil {
+		return domain.AdminUserDetail{}, err
+	}
 
 	// Snapshot metadata ONLY (never return payload ciphertext in admin API).
 	snapRows, err := s.db.QueryContext(ctx,
-		`SELECT id, slot, vault_version, revision, etag, byte_size, sha256_hex, created_at
+		`SELECT id, slot, vault_version, revision, etag, byte_size, sha256_hex, created_at, payload
 		 FROM vault_snapshots
 		 WHERE user_id = ?
 		 ORDER BY id DESC
@@ -1059,17 +1134,17 @@ func (s *SQLiteStore) GetAdminUserDetail(ctx context.Context, userID string, now
 	detail.Snapshots = make([]domain.AdminSnapshotMeta, 0)
 	for snapRows.Next() {
 		var (
-			sm     domain.AdminSnapshotMeta
-			shaHex string
+			sm      domain.AdminSnapshotMeta
+			shaHex  string
+			payload []byte
 		)
-		if err := snapRows.Scan(&sm.ID, &sm.Slot, &sm.VaultVersion, &sm.Revision, &sm.ETag, &sm.ByteSize, &shaHex, &sm.CreatedAt); err != nil {
+		if err := snapRows.Scan(&sm.ID, &sm.Slot, &sm.VaultVersion, &sm.Revision, &sm.ETag, &sm.ByteSize, &shaHex, &sm.CreatedAt, &payload); err != nil {
 			return domain.AdminUserDetail{}, err
 		}
-		if len(shaHex) > 12 {
-			sm.SHA256Prefix = shaHex[:12]
-		} else {
-			sm.SHA256Prefix = shaHex
-		}
+		sm.SHA256Prefix = sha256Prefix12(shaHex)
+		sm.SchemaVersion, sm.CipherFingerprint = extractEnvelopeProof(payload)
+		sm.IsOpaqueCiphertext = true
+		clear(payload)
 		detail.Snapshots = append(detail.Snapshots, sm)
 	}
 	if err := snapRows.Err(); err != nil {
@@ -1210,12 +1285,20 @@ func (s *SQLiteStore) PreviewPurgeExpired(ctx context.Context, now time.Time) (s
 	}
 	stats.AuditLogsDeleted = oldAudit + excessAudit
 
+	var expiredAdminRevoked, expiredAdminSessions int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM admin_revoked_sessions WHERE expires_at <= ?`,
 		nowStr,
-	).Scan(&stats.AdminRevokedDeleted); err != nil {
+	).Scan(&expiredAdminRevoked); err != nil {
 		return stats, 0, fmt.Errorf("preview admin_revoked_sessions: %w", err)
 	}
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM admin_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)`,
+		cutoff7d, cutoff7d,
+	).Scan(&expiredAdminSessions); err != nil {
+		return stats, 0, fmt.Errorf("preview admin_sessions: %w", err)
+	}
+	stats.AdminRevokedDeleted = expiredAdminRevoked + expiredAdminSessions
 
 	// Conservative per-row byte estimate for SQLite B-tree pages + actual idempotency payload bytes.
 	estBytes := stats.OTPChallengesDeleted*220 +

@@ -370,15 +370,51 @@ type AdminUserSummary struct {
 	LastActiveAt        *string `json:"last_active_at"`
 }
 
+type AdminSlotMeta struct {
+	Slot               string `json:"slot"`
+	VaultVersion       int    `json:"vault_version"`
+	SchemaVersion      int    `json:"schema_version"`
+	Revision           int    `json:"revision"`
+	ETag               string `json:"etag"`
+	ByteSize           int64  `json:"byte_size"`
+	SHA256Prefix       string `json:"sha256_prefix"`
+	CipherFingerprint  string `json:"cipher_fingerprint"`
+	IsOpaqueCiphertext bool   `json:"is_opaque_ciphertext"`
+	UpdatedAt          string `json:"updated_at"`
+}
+
 type AdminSnapshotMeta struct {
-	ID           int64  `json:"id"`
-	Slot         string `json:"slot"`
-	VaultVersion int    `json:"vault_version"`
-	Revision     int    `json:"revision"`
-	ETag         string `json:"etag"`
-	ByteSize     int64  `json:"byte_size"`
-	SHA256Prefix string `json:"sha256_prefix"`
-	CreatedAt    string `json:"created_at"`
+	ID                 int64  `json:"id"`
+	Slot               string `json:"slot"`
+	VaultVersion       int    `json:"vault_version"`
+	SchemaVersion      int    `json:"schema_version"`
+	Revision           int    `json:"revision"`
+	ETag               string `json:"etag"`
+	ByteSize           int64  `json:"byte_size"`
+	SHA256Prefix       string `json:"sha256_prefix"`
+	CipherFingerprint  string `json:"cipher_fingerprint"`
+	IsOpaqueCiphertext bool   `json:"is_opaque_ciphertext"`
+	CreatedAt          string `json:"created_at"`
+}
+
+type AdminSessionRecord struct {
+	ID         string
+	IP         string
+	UserAgent  string
+	CreatedAt  time.Time
+	LastSeenAt time.Time
+	ExpiresAt  time.Time
+	RevokedAt  *time.Time
+}
+
+type AdminSessionInfo struct {
+	ID         string `json:"id"`
+	IsCurrent  bool   `json:"is_current"`
+	IP         string `json:"ip"`
+	UserAgent  string `json:"user_agent"`
+	CreatedAt  string `json:"created_at"`
+	LastSeenAt string `json:"last_seen_at"`
+	ExpiresAt  string `json:"expires_at"`
 }
 
 type AdminUserDetail struct {
@@ -387,7 +423,7 @@ type AdminUserDetail struct {
 	KeyWrapVersion int                 `json:"key_wrap_version"`
 	KDFAlg         string              `json:"kdf_alg"`
 	KDFIterations  int                 `json:"kdf_iterations"`
-	Slots          []SlotSummary       `json:"slots"`
+	Slots          []AdminSlotMeta     `json:"slots"`
 	Snapshots      []AdminSnapshotMeta `json:"snapshots"`
 	Sessions       []SessionInfo       `json:"sessions"`
 	RecentAudit    []AuditLogEntry     `json:"recent_audit"`

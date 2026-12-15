@@ -199,6 +199,15 @@ func ensureSchemaUpgrades(ctx context.Context, db *sql.DB) error {
 			sid TEXT PRIMARY KEY,
 			expires_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS admin_sessions (
+			id TEXT PRIMARY KEY,
+			ip TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			last_seen_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			revoked_at TEXT
+		)`,
 		`CREATE TABLE IF NOT EXISTS daily_metrics (
 			day TEXT NOT NULL,
 			metric TEXT NOT NULL,
@@ -211,6 +220,7 @@ func ensureSchemaUpgrades(ctx context.Context, db *sql.DB) error {
 			updated_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_admin_revoked_sessions_expires ON admin_revoked_sessions (expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_admin_sessions_active ON admin_sessions (revoked_at, expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_users_created_at ON users (created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_users_disabled_at ON users (disabled_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_vault_blobs_updated_at ON vault_blobs (updated_at)`,
@@ -1970,7 +1980,7 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (store.Pu
 		deletedExcessAudit, _ := res.RowsAffected()
 		stats.AuditLogsDeleted = deletedOldAudit + deletedExcessAudit
 
-		// 7. Purge expired admin_revoked_sessions.
+		// 7. Purge expired admin_revoked_sessions and stale admin_sessions (>7d).
 		res, err = tx.ExecContext(ctx,
 			`DELETE FROM admin_revoked_sessions WHERE expires_at <= ?`,
 			nowStr,
@@ -1978,7 +1988,19 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (store.Pu
 		if err != nil {
 			return fmt.Errorf("purge admin_revoked_sessions: %w", err)
 		}
-		stats.AdminRevokedDeleted, _ = res.RowsAffected()
+		delAdminRevoked, _ := res.RowsAffected()
+
+		res, err = tx.ExecContext(ctx,
+			`DELETE FROM admin_sessions
+			 WHERE expires_at <= ?
+			    OR (revoked_at IS NOT NULL AND revoked_at <= ?)`,
+			cutoff7d, cutoff7d,
+		)
+		if err != nil {
+			return fmt.Errorf("purge admin_sessions: %w", err)
+		}
+		delAdminSessions, _ := res.RowsAffected()
+		stats.AdminRevokedDeleted = delAdminRevoked + delAdminSessions
 
 		// 8. Prune daily_metrics older than 90 days (keeps analytics table tiny).
 		cutoff90dDay := now.UTC().AddDate(0, 0, -90).Format("2006-01-02")
@@ -2007,13 +2029,184 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (store.Pu
 	return stats, err
 }
 
-func (s *SQLiteStore) RevokeAdminSession(ctx context.Context, sid string, expiresAt time.Time) error {
+func (s *SQLiteStore) CreateAdminSession(ctx context.Context, sess domain.AdminSessionRecord) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO admin_revoked_sessions (sid, expires_at) VALUES (?, ?)
-		 ON CONFLICT(sid) DO UPDATE SET expires_at = excluded.expires_at`,
-		sid, formatTime(expiresAt),
+		`INSERT INTO admin_sessions (id, ip, user_agent, created_at, last_seen_at, expires_at, revoked_at)
+		 VALUES (?, ?, ?, ?, ?, ?, NULL)
+		 ON CONFLICT(id) DO UPDATE SET
+		   ip = excluded.ip,
+		   user_agent = excluded.user_agent,
+		   last_seen_at = excluded.last_seen_at,
+		   expires_at = excluded.expires_at,
+		   revoked_at = NULL`,
+		sess.ID, sess.IP, sess.UserAgent,
+		formatTime(sess.CreatedAt), formatTime(sess.LastSeenAt), formatTime(sess.ExpiresAt),
 	)
 	return err
+}
+
+func (s *SQLiteStore) TouchAdminSession(ctx context.Context, sid string, now time.Time) error {
+	// Throttle writes: only update last_seen_at if older than 30s.
+	threshold := formatTime(now.Add(-30 * time.Second))
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE admin_sessions
+		 SET last_seen_at = ?
+		 WHERE id = ? AND revoked_at IS NULL AND last_seen_at < ?`,
+		formatTime(now), sid, threshold,
+	)
+	return err
+}
+
+func (s *SQLiteStore) ListActiveAdminSessions(ctx context.Context, now time.Time) ([]domain.AdminSessionRecord, error) {
+	nowStr := formatTime(now)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, ip, user_agent, created_at, last_seen_at, expires_at
+		 FROM admin_sessions
+		 WHERE revoked_at IS NULL AND expires_at > ?
+		 ORDER BY last_seen_at DESC, created_at DESC`,
+		nowStr,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]domain.AdminSessionRecord, 0)
+	for rows.Next() {
+		var (
+			rec         domain.AdminSessionRecord
+			createdStr  string
+			lastSeenStr string
+			expiresStr  string
+		)
+		if err := rows.Scan(&rec.ID, &rec.IP, &rec.UserAgent, &createdStr, &lastSeenStr, &expiresStr); err != nil {
+			return nil, err
+		}
+		if rec.CreatedAt, err = parseTime(createdStr); err != nil {
+			return nil, err
+		}
+		if rec.LastSeenAt, err = parseTime(lastSeenStr); err != nil {
+			return nil, err
+		}
+		if rec.ExpiresAt, err = parseTime(expiresStr); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) RevokeAdminSession(ctx context.Context, sid string, expiresAt time.Time) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		nowStr := formatTime(time.Now().UTC())
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO admin_revoked_sessions (sid, expires_at) VALUES (?, ?)
+			 ON CONFLICT(sid) DO UPDATE SET expires_at = excluded.expires_at`,
+			sid, formatTime(expiresAt),
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE admin_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
+			nowStr, sid,
+		); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *SQLiteStore) RevokeAdminSessionByID(ctx context.Context, sid string, now time.Time) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var expiresStr string
+		err := tx.QueryRowContext(ctx,
+			`SELECT expires_at FROM admin_sessions WHERE id = ?`,
+			sid,
+		).Scan(&expiresStr)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			return err
+		}
+		nowStr := formatTime(now)
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE admin_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
+			nowStr, sid,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO admin_revoked_sessions (sid, expires_at) VALUES (?, ?)
+			 ON CONFLICT(sid) DO UPDATE SET expires_at = excluded.expires_at`,
+			sid, expiresStr,
+		); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *SQLiteStore) RevokeOtherAdminSessions(ctx context.Context, keepSID string, now time.Time) (int64, error) {
+	var revokedCount int64
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		nowStr := formatTime(now)
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if keepSID == "" {
+			rows, err = tx.QueryContext(ctx,
+				`SELECT id, expires_at FROM admin_sessions WHERE revoked_at IS NULL AND expires_at > ?`,
+				nowStr,
+			)
+		} else {
+			rows, err = tx.QueryContext(ctx,
+				`SELECT id, expires_at FROM admin_sessions WHERE id != ? AND revoked_at IS NULL AND expires_at > ?`,
+				keepSID, nowStr,
+			)
+		}
+		if err != nil {
+			return err
+		}
+		type targetSess struct {
+			id  string
+			exp string
+		}
+		var targets []targetSess
+		for rows.Next() {
+			var t targetSess
+			if err := rows.Scan(&t.id, &t.exp); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			targets = append(targets, t)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		for _, t := range targets {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE admin_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
+				nowStr, t.id,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO admin_revoked_sessions (sid, expires_at) VALUES (?, ?)
+				 ON CONFLICT(sid) DO UPDATE SET expires_at = excluded.expires_at`,
+				t.id, t.exp,
+			); err != nil {
+				return err
+			}
+			revokedCount++
+		}
+		return nil
+	})
+	return revokedCount, err
 }
 
 func (s *SQLiteStore) IsAdminSessionRevoked(ctx context.Context, sid string, now time.Time) (bool, error) {
@@ -2022,18 +2215,28 @@ func (s *SQLiteStore) IsAdminSessionRevoked(ctx context.Context, sid string, now
 		`SELECT expires_at FROM admin_revoked_sessions WHERE sid = ?`,
 		sid,
 	).Scan(&expiresStr)
+	if err == nil {
+		exp, parseErr := parseTime(expiresStr)
+		if parseErr != nil {
+			return true, nil
+		}
+		if exp.After(now) {
+			return true, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+
+	var revokedStr sql.NullString
+	err = s.db.QueryRowContext(ctx,
+		`SELECT revoked_at FROM admin_sessions WHERE id = ?`,
+		sid,
+	).Scan(&revokedStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
 	}
-	exp, err := parseTime(expiresStr)
-	if err != nil {
-		return true, nil
-	}
-	if !exp.After(now) {
-		return false, nil
-	}
-	return true, nil
+	return revokedStr.Valid && revokedStr.String != "", nil
 }

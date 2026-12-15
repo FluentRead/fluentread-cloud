@@ -101,3 +101,28 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst 
 	}
 	return nil
 }
+
+// decodeOptionalJSONBody behaves like decodeJSONBody when a body is present, and succeeds
+// as a no-op when the request body is empty or whitespace-only.
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	raw, err := readLimitedBody(w, r, maxBytes)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return domain.ErrInvalidRequest("invalid JSON request body", nil)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return domain.ErrInvalidRequest("request body must contain a single JSON object", nil)
+	}
+	return nil
+}

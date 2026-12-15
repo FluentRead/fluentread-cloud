@@ -977,3 +977,375 @@ func TestAdminV13AnalyticsAuditExportUsersSortGCDryRunAndChecklist(t *testing.T)
 		t.Fatalf("expected plain-HTTP PUBLIC_URL checklist warning (not unset), got %+v", httpsCheck)
 	}
 }
+
+func doJSONReqFromIP(t *testing.T, h http.Handler, remoteAddr, method, path string, body any, headers map[string]string, cookies []*http.Cookie) *http.Response {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode body: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, "http://cloud.local"+path, &buf)
+	req.RemoteAddr = remoteAddr
+	req.Header.Set("User-Agent", "FluentRead-Test-UA/2.0")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Result()
+}
+
+func TestAdminPhase2ZeroKnowledgeProofLockoutSessionsAndReason(t *testing.T) {
+	const adminToken = "phase2-super-secret-admin-token-for-testing-777"
+	ctx := context.Background()
+	cfg := config.DefaultForEnv(config.EnvTest)
+	cfg.AdminToken = adminToken
+	cfg.PortalShowAdminLink = false
+	cfg.SiteName = "FluentRead Phase2"
+	cfg.DBDSN = t.TempDir() + "/admin-phase2.db"
+
+	st, err := sqlite.Open(ctx, cfg.DBDSN)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	m := mailer.NewStubMailer()
+	authSvc := service.NewAuthService(cfg, st, m)
+	vaultSvc := service.NewVaultService(cfg, st, authSvc)
+	srv := httpapi.NewServer(cfg, st, authSvc, vaultSvc, nil)
+	h := srv.Handler()
+	csrf := map[string]string{"X-Requested-With": "FluentRead-Admin"}
+
+	// 1. Public portal respects PortalShowAdminLink=false on both /api/public/info and /api/status.
+	for _, p := range []string{"/api/public/info", "/api/status"} {
+		resp := doJSONReq(t, h, http.MethodGet, p, nil, nil, nil)
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || out["show_admin_link"] != false {
+			t.Fatalf("expected show_admin_link=false on %s, got status=%d body=%+v", p, resp.StatusCode, out)
+		}
+	}
+
+	// 2. Brute-force lockout: 5 consecutive failures from same IP -> 429 lockout + admin_login_locked audit!
+	const attackerAddr = "10.20.30.40:50001"
+	for i := 1; i <= 4; i++ {
+		r := doJSONReqFromIP(t, h, attackerAddr, http.MethodPost, "/api/admin/login", map[string]string{"token": "wrong-attempt"}, csrf, nil)
+		r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i, r.StatusCode)
+		}
+	}
+	fifth := doJSONReqFromIP(t, h, attackerAddr, http.MethodPost, "/api/admin/login", map[string]string{"token": "wrong-attempt"}, csrf, nil)
+	fifth.Body.Close()
+	if fifth.StatusCode != http.StatusTooManyRequests || fifth.Header.Get("Retry-After") == "" {
+		t.Fatalf("5th consecutive failure must trigger 429 lockout with Retry-After, got status=%d retry=%q", fifth.StatusCode, fifth.Header.Get("Retry-After"))
+	}
+	// Even with the REAL token, locked IP stays blocked!
+	sixth := doJSONReqFromIP(t, h, attackerAddr, http.MethodPost, "/api/admin/login", map[string]string{"token": adminToken}, csrf, nil)
+	sixth.Body.Close()
+	if sixth.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("locked IP must stay blocked even with valid token, got %d", sixth.StatusCode)
+	}
+
+	// Valid login from a clean IP succeeds and resets prior partial failures.
+	const operatorAddr = "10.20.30.41:50002"
+	partialFail := doJSONReqFromIP(t, h, operatorAddr, http.MethodPost, "/api/admin/login", map[string]string{"token": "wrong-once"}, csrf, nil)
+	partialFail.Body.Close()
+	if partialFail.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", partialFail.StatusCode)
+	}
+
+	loginSession := func(addr string) ([]*http.Cookie, string) {
+		r := doJSONReqFromIP(t, h, addr, http.MethodPost, "/api/admin/login", map[string]string{"token": adminToken}, csrf, nil)
+		var out struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		cookies := r.Cookies()
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK || len(cookies) == 0 || out.SessionID == "" {
+			t.Fatalf("expected valid admin login from %s, got status=%d sid=%q", addr, r.StatusCode, out.SessionID)
+		}
+		return cookies, out.SessionID
+	}
+
+	c1, sid1 := loginSession(operatorAddr)
+	c2, sid2 := loginSession("10.20.30.42:50003")
+	c3, sid3 := loginSession("10.20.30.43:50004")
+
+	// 3. Active Admin Sessions: list, revoke single, revoke others, revoke all.
+	listSessResp := doJSONReqFromIP(t, h, operatorAddr, http.MethodGet, "/api/admin/sessions", nil, nil, c1)
+	var listSess struct {
+		Sessions []domain.AdminSessionInfo `json:"sessions"`
+		Total    int                       `json:"total"`
+	}
+	_ = json.NewDecoder(listSessResp.Body).Decode(&listSess)
+	listSessResp.Body.Close()
+	if listSessResp.StatusCode != http.StatusOK || listSess.Total != 3 {
+		t.Fatalf("expected 3 active admin sessions, got status=%d total=%d", listSessResp.StatusCode, listSess.Total)
+	}
+	currentMatches := 0
+	for _, s := range listSess.Sessions {
+		if s.IsCurrent && s.ID == sid1 {
+			currentMatches++
+		}
+		if s.UserAgent == "" || s.IP == "" {
+			t.Fatalf("expected IP and UserAgent on admin session, got %+v", s)
+		}
+	}
+	if currentMatches != 1 {
+		t.Fatalf("expected exactly 1 current session matching %s, got %+v", sid1, listSess.Sessions)
+	}
+
+	// Revoke single session sid2.
+	revSingle := doJSONReqFromIP(t, h, operatorAddr, http.MethodDelete, "/api/admin/sessions/"+sid2, nil, csrf, c1)
+	revSingle.Body.Close()
+	if revSingle.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 revoking admin session %s, got %d", sid2, revSingle.StatusCode)
+	}
+	checkS2 := doJSONReq(t, h, http.MethodGet, "/api/admin/overview", nil, nil, c2)
+	checkS2.Body.Close()
+	if checkS2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked admin session s2 must get 401, got %d", checkS2.StatusCode)
+	}
+
+	// Revoke all OTHER sessions (should revoke sid3, keep sid1).
+	revOthers := doJSONReqFromIP(t, h, operatorAddr, http.MethodDelete, "/api/admin/sessions", nil, csrf, c1)
+	var revOthersOut struct {
+		RevokedCount   int64 `json:"revoked_count"`
+		IncludeCurrent bool  `json:"include_current"`
+	}
+	_ = json.NewDecoder(revOthers.Body).Decode(&revOthersOut)
+	revOthers.Body.Close()
+	if revOthers.StatusCode != http.StatusOK || revOthersOut.RevokedCount != 1 || revOthersOut.IncludeCurrent {
+		t.Fatalf("expected 1 other session revoked, got status=%d out=%+v", revOthers.StatusCode, revOthersOut)
+	}
+	checkS3 := doJSONReq(t, h, http.MethodGet, "/api/admin/overview", nil, nil, c3)
+	checkS3.Body.Close()
+	if checkS3.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked admin session s3 (%s) must get 401, got %d", sid3, checkS3.StatusCode)
+	}
+	checkS1 := doJSONReq(t, h, http.MethodGet, "/api/admin/overview", nil, nil, c1)
+	checkS1.Body.Close()
+	if checkS1.StatusCode != http.StatusOK {
+		t.Fatalf("current admin session s1 must remain active, got %d", checkS1.StatusCode)
+	}
+
+	// 4. Zero-Knowledge Security Regression: never expose wrapped_vmk, kdf_salt, iv_b64, or raw ciphertext in ANY /api/admin/* response!
+	otpR := doJSONReq(t, h, http.MethodPost, "/v1/auth/otp/request", map[string]string{"email": "zkuser@example.com"}, nil, nil)
+	otpR.Body.Close()
+	sent, _ := m.LastFor("zkuser@example.com")
+	verR := doJSONReq(t, h, http.MethodPost, "/v1/auth/otp/verify", map[string]string{
+		"email": "zkuser@example.com", "code": sent.Code, "device_name": "Edge", "platform": "edge",
+	}, nil, nil)
+	var uAuth struct {
+		User        struct{ ID string `json:"id"` } `json:"user"`
+		AccessToken string                         `json:"access_token"`
+	}
+	_ = json.NewDecoder(verR.Body).Decode(&uAuth)
+	verR.Body.Close()
+
+	kdfSaltB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x1a}, 32))
+	wrappedVMKIV := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x2b}, 12))
+	wrappedVMKCT := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x3c}, 48))
+
+	metaR := doJSONReq(t, h, http.MethodPut, "/v1/vault/meta", map[string]any{
+		"format": "fluentread-vault-meta", "version": 1, "vault_id": "vault_zk_proof_01", "vault_version": 1, "key_wrap_version": 1,
+		"kdf":         map[string]any{"alg": "pbkdf2-sha256", "iterations": 600000, "salt_b64": kdfSaltB64},
+		"wrapped_vmk": map[string]any{"cipher": "AES-256-GCM", "iv_b64": wrappedVMKIV, "ciphertext_b64": wrappedVMKCT},
+	}, map[string]string{"Authorization": "Bearer " + uAuth.AccessToken, "If-None-Match": "*"}, nil)
+	metaR.Body.Close()
+	if metaR.StatusCode != http.StatusCreated {
+		t.Fatalf("init vault failed: %d", metaR.StatusCode)
+	}
+
+	rawCT := append([]byte{0xde, 0xad, 0xbe, 0xef}, bytes.Repeat([]byte{0x77}, 56)...)
+	rawCT = append(rawCT, 0xca, 0xfe)
+	slotCTB64 := base64.StdEncoding.EncodeToString(rawCT)
+	hkdfSaltB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x4d}, 32))
+	slotIVB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5e}, 12))
+
+	putSlot := func(rev int, ifMatch string) string {
+		hdr := map[string]string{"Authorization": "Bearer " + uAuth.AccessToken, "X-Vault-Version": "1"}
+		if ifMatch == "" {
+			hdr["If-None-Match"] = "*"
+		} else {
+			hdr["If-Match"] = ifMatch
+		}
+		r := doJSONReq(t, h, http.MethodPut, "/v1/vault/slots/vocabulary", map[string]any{
+			"format": "fluentread-e2ee-slot", "version": 1, "vault_id": "vault_zk_proof_01", "vault_version": 1,
+			"slot": "vocabulary", "schema_version": 2, "revision": rev, "encoding": "gzip+json",
+			"kdf_subkey": "hkdf-sha256", "kdf_info": "fluentread:slot:vocabulary",
+			"hkdf_salt_b64": hkdfSaltB64, "cipher": "AES-256-GCM", "iv_b64": slotIVB64, "ciphertext_b64": slotCTB64,
+		}, hdr, nil)
+		etag := r.Header.Get("ETag")
+		r.Body.Close()
+		if r.StatusCode != http.StatusCreated && r.StatusCode != http.StatusOK {
+			t.Fatalf("putSlot rev %d failed: %d", rev, r.StatusCode)
+		}
+		return etag
+	}
+	et1 := putSlot(1, "")
+	_ = putSlot(2, et1)
+
+	forbiddenSnippets := []string{
+		"wrapped_vmk",
+		"kdf_salt",
+		"salt_b64",
+		"ciphertext_b64",
+		"iv_b64",
+		kdfSaltB64,
+		wrappedVMKIV,
+		wrappedVMKCT,
+		hkdfSaltB64,
+		slotIVB64,
+		slotCTB64,
+	}
+	adminEndpoints := []string{
+		"/api/admin/users/" + uAuth.User.ID,
+		"/api/admin/users",
+		"/api/admin/overview",
+		"/api/admin/storage",
+		"/api/admin/audit?limit=100",
+		"/api/admin/config",
+	}
+	var userDetailBody []byte
+	for _, ep := range adminEndpoints {
+		resp := doJSONReq(t, h, http.MethodGet, ep, nil, nil, c1)
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s failed: %d", ep, resp.StatusCode)
+		}
+		bodyStr := buf.String()
+		if ep == "/api/admin/users/"+uAuth.User.ID {
+			userDetailBody = buf.Bytes()
+		}
+		for _, bad := range forbiddenSnippets {
+			if strings.Contains(bodyStr, bad) {
+				t.Fatalf("SECURITY VIOLATION: %s leaked forbidden key/ciphertext material %q!", ep, bad)
+			}
+		}
+	}
+
+	var ud domain.AdminUserDetail
+	if err := json.Unmarshal(userDetailBody, &ud); err != nil {
+		t.Fatalf("unmarshal user detail: %v", err)
+	}
+	if len(ud.Slots) != 1 || len(ud.Snapshots) != 1 {
+		t.Fatalf("expected 1 slot & 1 snapshot, got slots=%d snaps=%d", len(ud.Slots), len(ud.Snapshots))
+	}
+	wantFP := "deadbeef...cafe"
+	if ud.Slots[0].SchemaVersion != 2 || ud.Slots[0].CipherFingerprint != wantFP || !ud.Slots[0].IsOpaqueCiphertext || len(ud.Slots[0].SHA256Prefix) != 12 {
+		t.Fatalf("unexpected ZK slot metadata: %+v", ud.Slots[0])
+	}
+	if ud.Snapshots[0].SchemaVersion != 2 || ud.Snapshots[0].CipherFingerprint != wantFP || !ud.Snapshots[0].IsOpaqueCiphertext {
+		t.Fatalf("unexpected ZK snapshot metadata: %+v", ud.Snapshots[0])
+	}
+
+	// 5. High-sensitivity audit trails & operator reason on suspend / unsuspend / vault reset / delete / backup / export.
+	bkR := doJSONReqFromIP(t, h, operatorAddr, http.MethodGet, "/api/admin/maintenance/backup", nil, nil, c1)
+	bkR.Body.Close()
+	if bkR.StatusCode != http.StatusOK {
+		t.Fatalf("backup failed: %d", bkR.StatusCode)
+	}
+
+	expR := doJSONReqFromIP(t, h, operatorAddr, http.MethodGet, "/api/admin/audit/export?format=csv&status=warn", nil, nil, c1)
+	expR.Body.Close()
+	if expR.StatusCode != http.StatusOK {
+		t.Fatalf("audit export failed: %d", expR.StatusCode)
+	}
+
+	suspR := doJSONReqFromIP(t, h, operatorAddr, http.MethodPost, "/api/admin/users/"+uAuth.User.ID+"/suspend", map[string]string{
+		"reason": "abuse ticket #42\nreported via support",
+	}, csrf, c1)
+	suspR.Body.Close()
+	if suspR.StatusCode != http.StatusOK {
+		t.Fatalf("POST /suspend failed: %d", suspR.StatusCode)
+	}
+
+	unsuspR := doJSONReqFromIP(t, h, operatorAddr, http.MethodPost, "/api/admin/users/"+uAuth.User.ID+"/unsuspend", map[string]string{
+		"reason": "verified owner identity",
+	}, csrf, c1)
+	unsuspR.Body.Close()
+	if unsuspR.StatusCode != http.StatusOK {
+		t.Fatalf("POST /unsuspend failed: %d", unsuspR.StatusCode)
+	}
+
+	resetR := doJSONReqFromIP(t, h, operatorAddr, http.MethodPost, "/api/admin/users/"+uAuth.User.ID+"/vault/reset", map[string]string{
+		"confirm_email": "zkuser@example.com",
+		"reason":        "user lost passphrase",
+	}, csrf, c1)
+	resetR.Body.Close()
+	if resetR.StatusCode != http.StatusOK {
+		t.Fatalf("POST /vault/reset failed: %d", resetR.StatusCode)
+	}
+
+	delR := doJSONReqFromIP(t, h, operatorAddr, http.MethodDelete, "/api/admin/users/"+uAuth.User.ID, map[string]string{
+		"reason": "GDPR erasure request #99",
+	}, csrf, c1)
+	delR.Body.Close()
+	if delR.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE user with reason failed: %d", delR.StatusCode)
+	}
+
+	// Verify all required audit actions and operator reasons were recorded!
+	auditR := doJSONReq(t, h, http.MethodGet, "/api/admin/audit?limit=100", nil, nil, c1)
+	var auditRes struct {
+		Entries []domain.AuditLogEntry `json:"entries"`
+	}
+	_ = json.NewDecoder(auditR.Body).Decode(&auditRes)
+	auditR.Body.Close()
+
+	found := map[string]string{}
+	for _, e := range auditRes.Entries {
+		found[e.Action] = e.Status + "|" + e.Detail
+	}
+	if !strings.HasPrefix(found["admin_login_locked"], "warn|") {
+		t.Fatalf("expected admin_login_locked with warn status, got %q", found["admin_login_locked"])
+	}
+	if !strings.Contains(found["admin_backup_download"], "ip=10.20.30.41") {
+		t.Fatalf("expected admin_backup_download with IP, got %q", found["admin_backup_download"])
+	}
+	if !strings.Contains(found["admin_audit_export"], "filters=status=warn") {
+		t.Fatalf("expected admin_audit_export with filter summary, got %q", found["admin_audit_export"])
+	}
+	if !strings.Contains(found["admin_suspend_user"], "reason: abuse ticket #42 reported via support") {
+		t.Fatalf("expected sanitized reason in admin_suspend_user, got %q", found["admin_suspend_user"])
+	}
+	if !strings.Contains(found["admin_unsuspend_user"], "reason: verified owner identity") {
+		t.Fatalf("expected reason in admin_unsuspend_user, got %q", found["admin_unsuspend_user"])
+	}
+	if !strings.Contains(found["admin_reset_vault"], "reason: user lost passphrase") {
+		t.Fatalf("expected reason in admin_reset_vault, got %q", found["admin_reset_vault"])
+	}
+	if !strings.Contains(found["admin_delete_user"], "reason: GDPR erasure request #99") {
+		t.Fatalf("expected reason in admin_delete_user, got %q", found["admin_delete_user"])
+	}
+	if found["admin_session_revoke"] == "" || found["admin_sessions_revoke_others"] == "" {
+		t.Fatalf("expected admin session revoke audit logs, got %+v", found)
+	}
+
+	// Revoke all including current session -> current session immediately invalidated!
+	revAll := doJSONReqFromIP(t, h, operatorAddr, http.MethodDelete, "/api/admin/sessions?include_current=true", nil, csrf, c1)
+	revAll.Body.Close()
+	if revAll.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 revoking all sessions, got %d", revAll.StatusCode)
+	}
+	afterRevAll := doJSONReq(t, h, http.MethodGet, "/api/admin/overview", nil, nil, c1)
+	afterRevAll.Body.Close()
+	if afterRevAll.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after include_current=true revoke, got %d", afterRevAll.StatusCode)
+	}
+}

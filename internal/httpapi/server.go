@@ -30,6 +30,7 @@ type Server struct {
 	syncUserLimiter         *service.KeyedRateLimiter
 	adminLoginLimiter       *service.KeyedRateLimiter
 	adminLoginGlobalLimiter *service.KeyedRateLimiter
+	adminLoginLockout       *adminLoginLockout
 	adminSessionLimiter     *service.KeyedRateLimiter
 	adminMailerLimiter      *service.KeyedRateLimiter
 	adminSignKey            []byte
@@ -108,6 +109,7 @@ func NewServer(cfg config.Config, st store.Store, authSvc *service.AuthService, 
 		syncUserLimiter:         service.NewKeyedRateLimiter(cfg.RateLimitSyncUserRPM, 0, 10000, 15*time.Minute),
 		adminLoginLimiter:       service.NewKeyedRateLimiter(adminLoginRPM, adminLoginBurst, 2000, 15*time.Minute),
 		adminLoginGlobalLimiter: service.NewKeyedRateLimiter(adminLoginGlobalRPM, adminLoginGlobalBurst, 4, 15*time.Minute),
+		adminLoginLockout:       newAdminLoginLockout(5, 15*time.Minute, 15*time.Minute, 2000),
 		adminSessionLimiter:     service.NewKeyedRateLimiter(adminSessionRPM, 0, 5000, 5*time.Minute),
 		adminMailerLimiter:      service.NewKeyedRateLimiter(adminMailerRPM, 3, 500, 15*time.Minute),
 		adminSignKey:            adminSignKey,
@@ -151,15 +153,21 @@ func NewServer(cfg config.Config, st store.Store, authSvc *service.AuthService, 
 	mux.HandleFunc("GET /api/admin/session", s.handleAdminSession)
 	mux.HandleFunc("POST /api/admin/login", s.handleAdminLogin)
 	mux.HandleFunc("POST /api/admin/logout", s.handleAdminLogout)
+	mux.HandleFunc("GET /api/admin/sessions", s.withAdminAuth(s.handleAdminListSessions, false))
+	mux.HandleFunc("DELETE /api/admin/sessions/{id}", s.withAdminAuth(s.handleAdminRevokeSessionByID, true))
+	mux.HandleFunc("DELETE /api/admin/sessions", s.withAdminAuth(s.handleAdminRevokeOtherSessions, true))
 	mux.HandleFunc("GET /api/admin/overview", s.withAdminAuth(s.handleAdminOverview, false))
 	mux.HandleFunc("GET /api/admin/analytics", s.withAdminAuth(s.handleAdminAnalytics, false))
 	mux.HandleFunc("GET /api/admin/users", s.withAdminAuth(s.handleAdminListUsers, false))
 	mux.HandleFunc("GET /api/admin/users/{id}", s.withAdminAuth(s.handleAdminGetUser, false))
 	mux.HandleFunc("PATCH /api/admin/users/{id}/quota", s.withAdminAuth(s.handleAdminUpdateUserQuota, true))
 	mux.HandleFunc("PATCH /api/admin/users/{id}/status", s.withAdminAuth(s.handleAdminUpdateUserStatus, true))
+	mux.HandleFunc("POST /api/admin/users/{id}/suspend", s.withAdminAuth(s.handleAdminSuspendUser, true))
+	mux.HandleFunc("POST /api/admin/users/{id}/unsuspend", s.withAdminAuth(s.handleAdminUnsuspendUser, true))
 	mux.HandleFunc("POST /api/admin/users/{id}/revoke-sessions", s.withAdminAuth(s.handleAdminRevokeUserSessions, true))
 	mux.HandleFunc("DELETE /api/admin/users/{id}/sessions/{sessionId}", s.withAdminAuth(s.handleAdminRevokeSingleSession, true))
 	mux.HandleFunc("POST /api/admin/users/{id}/reset-vault", s.withAdminAuth(s.handleAdminResetUserVault, true))
+	mux.HandleFunc("POST /api/admin/users/{id}/vault/reset", s.withAdminAuth(s.handleAdminResetUserVault, true))
 	mux.HandleFunc("DELETE /api/admin/users/{id}", s.withAdminAuth(s.handleAdminDeleteUser, true))
 	mux.HandleFunc("GET /api/admin/storage", s.withAdminAuth(s.handleAdminStorage, false))
 	mux.HandleFunc("GET /api/admin/maintenance/gc/preview", s.withAdminAuth(s.handleAdminPreviewGC, false))

@@ -188,6 +188,24 @@ func TestV12ConfigOptionsAndValidation(t *testing.T) {
 	if _, err := Load(nil, envMap(map[string]string{"HOMEPAGE_URL": "ftp://example.com"})); err == nil || !strings.Contains(err.Error(), "HOMEPAGE_URL") {
 		t.Fatalf("expected HOMEPAGE_URL ftp: scheme rejection, got %v", err)
 	}
+
+	// PUBLIC_SHOW_ADMIN_LINK overrides legacy PORTAL_SHOW_ADMIN_LINK and CLI --public-show-admin-link overrides env.
+	pubCfg, err := Load(nil, envMap(map[string]string{
+		"PORTAL_SHOW_ADMIN_LINK": "true",
+		"PUBLIC_SHOW_ADMIN_LINK": "false",
+	}))
+	if err != nil {
+		t.Fatalf("PUBLIC_SHOW_ADMIN_LINK load failed: %v", err)
+	}
+	if pubCfg.PortalShowAdminLink {
+		t.Fatalf("expected PUBLIC_SHOW_ADMIN_LINK=false to override PORTAL_SHOW_ADMIN_LINK=true")
+	}
+	pubFlagCfg, err := Load([]string{"--public-show-admin-link=true"}, envMap(map[string]string{
+		"PUBLIC_SHOW_ADMIN_LINK": "false",
+	}))
+	if err != nil || !pubFlagCfg.PortalShowAdminLink {
+		t.Fatalf("expected --public-show-admin-link=true flag to win, got cfg=%+v err=%v", pubFlagCfg, err)
+	}
 }
 
 func TestProdValidationFailFast(t *testing.T) {

@@ -309,6 +309,13 @@ func applyEnv(cfg *Config, getenv func(string) (string, bool)) error {
 		}
 		cfg.PortalShowAdminLink = b
 	}
+	if v, ok := getenv("PUBLIC_SHOW_ADMIN_LINK"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid PUBLIC_SHOW_ADMIN_LINK: %w", err)
+		}
+		cfg.PortalShowAdminLink = b
+	}
 	if v, ok := getenv("MAX_USERS"); ok && strings.TrimSpace(v) != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(v))
 		if err != nil {
@@ -425,7 +432,8 @@ func applyFlags(cfg *Config, args []string) error {
 		regModeFlag          = fs.String("registration-mode", cfg.RegistrationMode, "registration policy (open|allowlist|closed)")
 		allowedEmailsFlag    = fs.String("allowed-emails", strings.Join(cfg.AllowedEmails, ","), "comma-separated allowlisted email addresses")
 		allowedDomainsFlag   = fs.String("allowed-email-domains", strings.Join(cfg.AllowedEmailDomains, ","), "comma-separated allowlisted email domains")
-		showAdminLinkFlag    = fs.Bool("portal-show-admin-link", cfg.PortalShowAdminLink, "show Admin Console link on public status portal")
+		showAdminLinkFlag       = fs.Bool("portal-show-admin-link", cfg.PortalShowAdminLink, "legacy alias for --public-show-admin-link")
+		publicShowAdminLinkFlag = fs.Bool("public-show-admin-link", cfg.PortalShowAdminLink, "show Admin Console link on public status portal")
 		maxUsersFlag         = fs.Int("max-users", cfg.MaxUsers, "maximum registered users (0 = unlimited)")
 		maxTotalStorageFlag  = fs.Int64("max-total-storage-bytes", cfg.MaxTotalStorageBytes, "maximum total instance storage bytes (0 = unlimited)")
 		maxUserBytesFlag     = fs.Int64("max-user-bytes", cfg.MaxUserStorageBytes, "max storage bytes per user")
@@ -483,6 +491,8 @@ func applyFlags(cfg *Config, args []string) error {
 			cfg.AllowedEmailDomains = splitDomainCSV(*allowedDomainsFlag)
 		case "portal-show-admin-link":
 			cfg.PortalShowAdminLink = *showAdminLinkFlag
+		case "public-show-admin-link":
+			cfg.PortalShowAdminLink = *publicShowAdminLinkFlag
 		case "max-users":
 			cfg.MaxUsers = *maxUsersFlag
 		case "max-total-storage-bytes":

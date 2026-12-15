@@ -24,8 +24,9 @@ import (
 type ctxKey string
 
 const (
-	ctxKeyRequestID ctxKey = "request_id"
-	ctxKeyPrincipal ctxKey = "principal"
+	ctxKeyRequestID    ctxKey = "request_id"
+	ctxKeyPrincipal    ctxKey = "principal"
+	ctxKeyAdminSession ctxKey = "admin_session"
 )
 
 func requestIDFromContext(ctx context.Context) string {

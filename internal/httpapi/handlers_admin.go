@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fluentread-cloud/internal/config"
@@ -43,6 +44,167 @@ type adminSessionPayload struct {
 	SID string `json:"sid"`
 	Exp int64  `json:"exp"`
 	Iat int64  `json:"iat"`
+}
+
+func adminSessionFromContext(ctx context.Context) (adminSessionPayload, bool) {
+	v, ok := ctx.Value(ctxKeyAdminSession).(adminSessionPayload)
+	return v, ok
+}
+
+type lockoutRecord struct {
+	failures    int
+	windowStart time.Time
+	lockedUntil time.Time
+	lastSeen    time.Time
+}
+
+// adminLoginLockout enforces consecutive-failure per-IP lockouts with bounded memory.
+type adminLoginLockout struct {
+	mu           sync.Mutex
+	entries      map[string]*lockoutRecord
+	maxFailures  int
+	window       time.Duration
+	lockDuration time.Duration
+	maxKeys      int
+}
+
+func newAdminLoginLockout(maxFailures int, window, lockDuration time.Duration, maxKeys int) *adminLoginLockout {
+	if maxFailures < 1 {
+		maxFailures = 5
+	}
+	if window <= 0 {
+		window = 15 * time.Minute
+	}
+	if lockDuration <= 0 {
+		lockDuration = 15 * time.Minute
+	}
+	if maxKeys < 10 {
+		maxKeys = 2000
+	}
+	return &adminLoginLockout{
+		entries:      make(map[string]*lockoutRecord),
+		maxFailures:  maxFailures,
+		window:       window,
+		lockDuration: lockDuration,
+		maxKeys:      maxKeys,
+	}
+}
+
+func (l *adminLoginLockout) Check(ip string, now time.Time) (locked bool, retryAfter time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rec, ok := l.entries[ip]
+	if !ok {
+		return false, 0
+	}
+	if now.Before(rec.lockedUntil) {
+		rem := rec.lockedUntil.Sub(now)
+		if rem < time.Second {
+			rem = time.Second
+		}
+		return true, rem
+	}
+	if now.Sub(rec.windowStart) > l.window {
+		delete(l.entries, ip)
+	}
+	return false, 0
+}
+
+// RecordFailure increments consecutive failures for ip. Returns (justLocked, retryAfter).
+func (l *adminLoginLockout) RecordFailure(ip string, now time.Time) (justLocked bool, retryAfter time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entries) >= l.maxKeys {
+		l.pruneLocked(now)
+	}
+	rec, ok := l.entries[ip]
+	if !ok || now.Sub(rec.windowStart) > l.window || (!rec.lockedUntil.IsZero() && !now.Before(rec.lockedUntil)) {
+		rec = &lockoutRecord{
+			failures:    0,
+			windowStart: now,
+		}
+		l.entries[ip] = rec
+	}
+	rec.lastSeen = now
+	rec.failures++
+	if rec.failures >= l.maxFailures {
+		rec.lockedUntil = now.Add(l.lockDuration)
+		return true, l.lockDuration
+	}
+	return false, 0
+}
+
+func (l *adminLoginLockout) Reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.entries, ip)
+}
+
+func (l *adminLoginLockout) pruneLocked(now time.Time) {
+	for k, rec := range l.entries {
+		if now.After(rec.lockedUntil) && now.Sub(rec.windowStart) > l.window {
+			delete(l.entries, k)
+		}
+	}
+	if len(l.entries) >= l.maxKeys {
+		// Evict oldest seen entry to keep memory strictly bounded.
+		var oldestKey string
+		var oldestTime time.Time
+		for k, rec := range l.entries {
+			if oldestKey == "" || rec.lastSeen.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = rec.lastSeen
+			}
+		}
+		if oldestKey != "" {
+			delete(l.entries, oldestKey)
+		}
+	}
+}
+
+func sanitizeOperatorReason(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	lastSpace := false
+	for _, r := range trimmed {
+		if r == '\r' || r == '\n' || r == '\t' {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = r == ' '
+	}
+	cleaned := strings.TrimSpace(b.String())
+	runes := []rune(cleaned)
+	if len(runes) > 240 {
+		return string(runes[:240])
+	}
+	return cleaned
+}
+
+func appendAuditReason(detail, reason string) string {
+	r := sanitizeOperatorReason(reason)
+	if r == "" {
+		return detail
+	}
+	if detail == "" {
+		return "reason: " + r
+	}
+	return detail + " | reason: " + r
+}
+
+func sanitizeUserAgent(raw string) string {
+	return sanitizeOperatorReason(raw)
 }
 
 // optionalNullableInt64 distinguishes an omitted JSON key from an explicit null or integer value.
@@ -251,11 +413,14 @@ func (s *Server) withAdminAuth(next http.HandlerFunc, requireCSRF bool) http.Han
 				return
 			}
 		}
-		if _, ok := s.parseAdminCookie(r); !ok {
+		p, ok := s.parseAdminCookie(r)
+		if !ok {
 			s.writeError(w, r, domain.ErrUnauthorized("admin authentication required"))
 			return
 		}
-		next(w, r)
+		_ = s.store.TouchAdminSession(r.Context(), p.SID, time.Now().UTC())
+		ctx := context.WithValue(r.Context(), ctxKeyAdminSession, p)
+		next(w, r.WithContext(ctx))
 	}
 }
 
@@ -371,6 +536,21 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ip := s.clientIP(r)
+	now := time.Now().UTC()
+
+	// Strict per-IP consecutive-failure lockout (5 failures in 15m -> 15m lock).
+	// NEVER write SQLite audit_logs on subsequent 429s while locked (prevents write-lock DoS).
+	if locked, retryAfter := s.adminLoginLockout.Check(ip, now); locked {
+		sec := int(retryAfter.Seconds())
+		if sec < 1 {
+			sec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		s.writeError(w, r, domain.ErrRateLimited(sec))
+		return
+	}
+
 	// Global + per-IP brute-force limiters; NEVER write SQLite audit_logs on 429 (prevents write-lock DoS).
 	if ok, retryAfter := s.adminLoginGlobalLimiter.Allow("global"); !ok {
 		sec := int(retryAfter.Seconds())
@@ -384,7 +564,6 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, domain.ErrRateLimited(sec))
 		return
 	}
-	ip := s.clientIP(r)
 	if ok, retryAfter := s.adminLoginLimiter.Allow(ip); !ok {
 		sec := int(retryAfter.Seconds())
 		if sec < 1 {
@@ -406,14 +585,37 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.verifyAdminToken(req.Token) {
+		justLocked, lockRetry := s.adminLoginLockout.RecordFailure(ip, now)
+		if justLocked {
+			sec := int(lockRetry.Seconds())
+			if sec < 1 {
+				sec = 1
+			}
+			s.recordAudit(r, "admin", "admin_login_locked", "console", "warn", fmt.Sprintf("ip=%s locked for %ds after 5 consecutive failed attempts", ip, sec))
+			w.Header().Set("Retry-After", strconv.Itoa(sec))
+			s.writeError(w, r, domain.ErrRateLimited(sec))
+			return
+		}
 		s.recordAudit(r, "admin", "admin_login", "console", "failed", "invalid admin token")
 		s.writeError(w, r, domain.ErrUnauthorized("invalid admin token"))
 		return
 	}
 
-	now := time.Now().UTC()
+	s.adminLoginLockout.Reset(ip)
+
 	cookieVal, payload, err := s.issueAdminCookieValue(now)
 	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.store.CreateAdminSession(r.Context(), domain.AdminSessionRecord{
+		ID:         payload.SID,
+		IP:         ip,
+		UserAgent:  sanitizeUserAgent(r.UserAgent()),
+		CreatedAt:  now,
+		LastSeenAt: now,
+		ExpiresAt:  time.Unix(payload.Exp, 0).UTC(),
+	}); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -423,6 +625,7 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
+		"session_id":    payload.SID,
 		"expires_at":    time.Unix(payload.Exp, 0).UTC().Format(time.RFC3339),
 	})
 }
@@ -438,6 +641,79 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setAdminCookie(w, r, "", -1)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAdminListSessions(w http.ResponseWriter, r *http.Request) {
+	current, _ := adminSessionFromContext(r.Context())
+	records, err := s.store.ListActiveAdminSessions(r.Context(), time.Now().UTC())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	sessions := make([]domain.AdminSessionInfo, 0, len(records))
+	for _, rec := range records {
+		sessions = append(sessions, domain.AdminSessionInfo{
+			ID:         rec.ID,
+			IsCurrent:  rec.ID == current.SID,
+			IP:         rec.IP,
+			UserAgent:  rec.UserAgent,
+			CreatedAt:  rec.CreatedAt.UTC().Format(time.RFC3339),
+			LastSeenAt: rec.LastSeenAt.UTC().Format(time.RFC3339),
+			ExpiresAt:  rec.ExpiresAt.UTC().Format(time.RFC3339),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": sessions,
+		"total":    len(sessions),
+	})
+}
+
+func (s *Server) handleAdminRevokeSessionByID(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.PathValue("id"))
+	if sid == "" {
+		s.writeError(w, r, domain.ErrInvalidRequest("session id is required", nil))
+		return
+	}
+	current, _ := adminSessionFromContext(r.Context())
+	if err := s.store.RevokeAdminSessionByID(r.Context(), sid, time.Now().UTC()); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, r, domain.ErrNotFound("admin session not found"))
+			return
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	if sid == current.SID {
+		s.setAdminCookie(w, r, "", -1)
+	}
+	s.recordAudit(r, "admin", "admin_session_revoke", "console", "ok", fmt.Sprintf("revoked admin session %s", sid))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAdminRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
+	current, _ := adminSessionFromContext(r.Context())
+	includeCurrent := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_current")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("include_current")) == "1"
+
+	keepSID := current.SID
+	if includeCurrent {
+		keepSID = ""
+	}
+	revokedCount, err := s.store.RevokeOtherAdminSessions(r.Context(), keepSID, time.Now().UTC())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if includeCurrent {
+		s.setAdminCookie(w, r, "", -1)
+		s.recordAudit(r, "admin", "admin_sessions_revoke_all", "console", "ok", fmt.Sprintf("revoked all %d active admin sessions", revokedCount))
+	} else {
+		s.recordAudit(r, "admin", "admin_sessions_revoke_others", "console", "ok", fmt.Sprintf("revoked %d other admin sessions", revokedCount))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revoked_count":   revokedCount,
+		"include_current": includeCurrent,
+	})
 }
 
 // --- Admin Overview & Telemetry ---
@@ -613,25 +889,7 @@ func (s *Server) handleAdminUpdateUserQuota(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (s *Server) handleAdminUpdateUserStatus(w http.ResponseWriter, r *http.Request) {
-	userID := strings.TrimSpace(r.PathValue("id"))
-	if userID == "" {
-		s.writeError(w, r, domain.ErrInvalidRequest("user id is required", nil))
-		return
-	}
-	var req struct {
-		Status string `json:"status"`
-	}
-	if err := decodeJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	status := strings.ToLower(strings.TrimSpace(req.Status))
-	if status != "active" && status != "suspended" {
-		s.writeError(w, r, domain.ErrInvalidRequest(`status must be "active" or "suspended"`, nil))
-		return
-	}
-
+func (s *Server) applyUserSuspensionStatus(w http.ResponseWriter, r *http.Request, userID, status, reason string) {
 	user, err := s.store.GetUserByID(r.Context(), userID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -660,9 +918,11 @@ func (s *Server) handleAdminUpdateUserStatus(w http.ResponseWriter, r *http.Requ
 	}
 
 	if suspended {
-		s.recordAuditForUser(r, "admin", "admin_suspend_user", maskEmailAddress(user.Email), userID, "ok", "account suspended and active sessions revoked")
+		detail := appendAuditReason("account suspended and active sessions revoked", reason)
+		s.recordAuditForUser(r, "admin", "admin_suspend_user", maskEmailAddress(user.Email), userID, "ok", detail)
 	} else {
-		s.recordAuditForUser(r, "admin", "admin_unsuspend_user", maskEmailAddress(user.Email), userID, "ok", "account re-enabled")
+		detail := appendAuditReason("account re-enabled", reason)
+		s.recordAuditForUser(r, "admin", "admin_unsuspend_user", maskEmailAddress(user.Email), userID, "ok", detail)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -672,10 +932,71 @@ func (s *Server) handleAdminUpdateUserStatus(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+func (s *Server) handleAdminUpdateUserStatus(w http.ResponseWriter, r *http.Request) {
+	userID := strings.TrimSpace(r.PathValue("id"))
+	if userID == "" {
+		s.writeError(w, r, domain.ErrInvalidRequest("user id is required", nil))
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+		Reason string `json:"reason"`
+	}
+	if err := decodeJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	if status != "active" && status != "suspended" {
+		s.writeError(w, r, domain.ErrInvalidRequest(`status must be "active" or "suspended"`, nil))
+		return
+	}
+	s.applyUserSuspensionStatus(w, r, userID, status, req.Reason)
+}
+
+func (s *Server) handleAdminSuspendUser(w http.ResponseWriter, r *http.Request) {
+	userID := strings.TrimSpace(r.PathValue("id"))
+	if userID == "" {
+		s.writeError(w, r, domain.ErrInvalidRequest("user id is required", nil))
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeOptionalJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.applyUserSuspensionStatus(w, r, userID, "suspended", req.Reason)
+}
+
+func (s *Server) handleAdminUnsuspendUser(w http.ResponseWriter, r *http.Request) {
+	userID := strings.TrimSpace(r.PathValue("id"))
+	if userID == "" {
+		s.writeError(w, r, domain.ErrInvalidRequest("user id is required", nil))
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeOptionalJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.applyUserSuspensionStatus(w, r, userID, "active", req.Reason)
+}
+
 func (s *Server) handleAdminRevokeUserSessions(w http.ResponseWriter, r *http.Request) {
 	userID := strings.TrimSpace(r.PathValue("id"))
 	if userID == "" {
 		s.writeError(w, r, domain.ErrInvalidRequest("user id is required", nil))
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeOptionalJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
+		s.writeError(w, r, err)
 		return
 	}
 	user, err := s.store.GetUserByID(r.Context(), userID)
@@ -691,7 +1012,7 @@ func (s *Server) handleAdminRevokeUserSessions(w http.ResponseWriter, r *http.Re
 		s.writeError(w, r, err)
 		return
 	}
-	s.recordAuditForUser(r, "admin", "admin_revoke_sessions", maskEmailAddress(user.Email), userID, "ok", "all device sessions revoked")
+	s.recordAuditForUser(r, "admin", "admin_revoke_sessions", maskEmailAddress(user.Email), userID, "ok", appendAuditReason("all device sessions revoked", req.Reason))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user_id": userID,
 		"revoked": true,
@@ -734,6 +1055,7 @@ func (s *Server) handleAdminResetUserVault(w http.ResponseWriter, r *http.Reques
 	}
 	var req struct {
 		ConfirmEmail string `json:"confirm_email"`
+		Reason       string `json:"reason"`
 	}
 	if err := decodeJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
 		s.writeError(w, r, err)
@@ -786,7 +1108,8 @@ func (s *Server) handleAdminResetUserVault(w http.ResponseWriter, r *http.Reques
 		}(user.Email, alertMsg)
 	}
 
-	s.recordAuditForUser(r, "admin", "admin_reset_vault", maskEmailAddress(user.Email), user.ID, "ok", fmt.Sprintf("vault wiped and all sessions revoked (next_vv=%d)", nextVV))
+	detail := appendAuditReason(fmt.Sprintf("vault wiped and all sessions revoked (next_vv=%d)", nextVV), req.Reason)
+	s.recordAuditForUser(r, "admin", "admin_reset_vault", maskEmailAddress(user.Email), user.ID, "ok", detail)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user_id":            user.ID,
 		"reset":              true,
@@ -798,6 +1121,13 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	userID := strings.TrimSpace(r.PathValue("id"))
 	if userID == "" {
 		s.writeError(w, r, domain.ErrInvalidRequest("user id is required", nil))
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeOptionalJSONBody(w, r, maxAuthBodyBytes, &req); err != nil {
+		s.writeError(w, r, err)
 		return
 	}
 	user, err := s.store.GetUserByID(r.Context(), userID)
@@ -813,7 +1143,7 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.recordAuditForUser(r, "admin", "admin_delete_user", maskEmailAddress(user.Email), user.ID, "ok", "account and encrypted vault purged")
+	s.recordAuditForUser(r, "admin", "admin_delete_user", maskEmailAddress(user.Email), user.ID, "ok", appendAuditReason("account and encrypted vault purged", req.Reason))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -948,7 +1278,7 @@ func (s *Server) handleAdminBackupDB(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 	_ = s.store.SetSystemMeta(r.Context(), "last_backup_at", now.Format(time.RFC3339), now)
-	s.recordAudit(r, "admin", "admin_db_backup", "sqlite", "ok", fmt.Sprintf("downloaded %d byte backup", info.Size()))
+	s.recordAudit(r, "admin", "admin_backup_download", "sqlite", "ok", fmt.Sprintf("downloaded %d byte backup from ip=%s", info.Size(), s.clientIP(r)))
 
 	filename := fmt.Sprintf("fluentread-cloud-backup-%s.db", now.Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/vnd.sqlite3")
@@ -1049,7 +1379,30 @@ func (s *Server) handleAdminAuditExport(w http.ResponseWriter, r *http.Request) 
 	}
 
 	now := time.Now().UTC()
-	s.recordAudit(r, "admin", "admin_audit_export", "audit_logs", "ok", fmt.Sprintf("format=%s rows=%d", format, len(entries)))
+	var filterParts []string
+	if filter.Query != "" {
+		filterParts = append(filterParts, "q="+sanitizeOperatorReason(filter.Query))
+	}
+	if filter.ActorType != "" {
+		filterParts = append(filterParts, "actor="+filter.ActorType)
+	}
+	if filter.Action != "" {
+		filterParts = append(filterParts, "action="+filter.Action)
+	}
+	if filter.Status != "" {
+		filterParts = append(filterParts, "status="+filter.Status)
+	}
+	if filter.From != "" {
+		filterParts = append(filterParts, "from="+filter.From)
+	}
+	if filter.To != "" {
+		filterParts = append(filterParts, "to="+filter.To)
+	}
+	filterDesc := "none"
+	if len(filterParts) > 0 {
+		filterDesc = strings.Join(filterParts, ",")
+	}
+	s.recordAudit(r, "admin", "admin_audit_export", "audit_logs", "ok", fmt.Sprintf("format=%s rows=%d filters=%s ip=%s", format, len(entries), filterDesc, s.clientIP(r)))
 
 	ts := now.Format("20060102-150405")
 	if format == "json" {

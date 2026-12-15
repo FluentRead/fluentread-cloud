@@ -232,3 +232,16 @@ CREATE TABLE IF NOT EXISTS admin_revoked_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_admin_revoked_sessions_expires
     ON admin_revoked_sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    id TEXT PRIMARY KEY,
+    ip TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_active
+    ON admin_sessions (revoked_at, expires_at);

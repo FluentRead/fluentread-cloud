@@ -145,8 +145,13 @@ type Store interface {
 	SetSystemMeta(ctx context.Context, key, value string, now time.Time) error
 	GetSystemMeta(ctx context.Context, keys ...string) (map[string]string, error)
 
-	// Admin Session Revocation (persistent across restarts)
+	// Admin Sessions & Revocation (persistent across restarts)
+	CreateAdminSession(ctx context.Context, sess domain.AdminSessionRecord) error
+	TouchAdminSession(ctx context.Context, sid string, now time.Time) error
+	ListActiveAdminSessions(ctx context.Context, now time.Time) ([]domain.AdminSessionRecord, error)
 	RevokeAdminSession(ctx context.Context, sid string, expiresAt time.Time) error
+	RevokeAdminSessionByID(ctx context.Context, sid string, now time.Time) error
+	RevokeOtherAdminSessions(ctx context.Context, keepSID string, now time.Time) (int64, error)
 	IsAdminSessionRevoked(ctx context.Context, sid string, now time.Time) (bool, error)
 
 	// Admin & Audit (Zero-Knowledge metadata & operational controls only)

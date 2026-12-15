@@ -178,4 +178,7 @@ VALUES ('u_legacy', 'legacy@fluentread.app', '2026-12-01T00:00:00Z', '2026-12-01
 	if _, err := st.GetAdminStorageStats(ctx, now); err != nil {
 		t.Fatalf("GetAdminStorageStats failed on upgraded legacy DB: %v", err)
 	}
+	if _, err := st.ListActiveAdminSessions(ctx, now); err != nil {
+		t.Fatalf("ListActiveAdminSessions failed on upgraded legacy DB: %v", err)
+	}
 }
